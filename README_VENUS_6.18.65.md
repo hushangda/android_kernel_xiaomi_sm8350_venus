@@ -54,3 +54,18 @@ The final kernel Image.gz SHA-256 is recorded in `FINAL_BUILD_PROVENANCE.json` i
 ## Safety
 
 This is a source snapshot, not a flash script. No boot/vendor_boot/dtbo/vbmeta partitions are modified by copying or building this source.
+
+## Independent clean-copy full build result
+
+A full build was completed from this clean source directory on 2026-12-01:
+
+- `Image.gz modules`: exit code 0
+- Official SukiSU ABI verification: PASS
+- Venus build identity verification: PASS
+- Archived `.config` and generated `.config`: byte-identical (SHA-256 recorded)
+- Build log: `docs/clean-copy-full-build.log`
+- Machine-readable result: `docs/CLEAN_COPY_BUILD_VERIFICATION.json`
+- Artifact checksums: `docs/clean-copy-build-artifacts.sha256`
+- Build output directory: `/home/abc/venus-6.18.65-clean-out`
+
+The newly rebuilt `Image.gz` is a fresh clean-copy build artifact. It was not separately boot-tested on the phone; the earlier boot-tested image and its manifest are retained in the provenance path above. Do not treat a successful compile as a new device boot test.
