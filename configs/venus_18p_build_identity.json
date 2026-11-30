@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "description": "18P reference display identity; source, toolchain and Venus hardware stay independently recorded.",
+  "source_kernelversion": "6.18.65",
+  "kernel_release": "6.18.21-android17-5-g805aa6adea19-abogki576585092-4k",
+  "build_user": "kleaf",
+  "build_host": "build-host",
+  "build_number": "1",
+  "build_timestamp": "Wed Sep 23 09:23:45 UTC 2026",
+  "uts_version": "#1 SMP PREEMPT Wed Sep 23 09:23:45 UTC 2026",
+  "compiler_display": "Android (15323222, +pgo, +bolt, +lto, +mlgo, based on r584948c) clang version 22.0.1 (https://android.googlesource.com/toolchain/llvm-project 2d65e4108033380e6fe8e08b1f1826cd2bfb0c99), LLD 22.0.1 (/mnt/disks/build-disk/src/googleplex-android/llvm-r584948-release/out/llvm-project/llvm 2d65e4108033380e6fe8e08b1f1826cd2bfb0c99)",
+  "machine": "aarch64",
+  "linux_banner": "Linux version 6.18.21-android17-5-g805aa6adea19-abogki576585092-4k (kleaf@build-host) (Android (15323222, +pgo, +bolt, +lto, +mlgo, based on r584948c) clang version 22.0.1 (https://android.googlesource.com/toolchain/llvm-project 2d65e4108033380e6fe8e08b1f1826cd2bfb0c99), LLD 22.0.1 (/mnt/disks/build-disk/src/googleplex-android/llvm-r584948-release/out/llvm-project/llvm 2d65e4108033380e6fe8e08b1f1826cd2bfb0c99)) #1 SMP PREEMPT Wed Sep 23 09:23:45 UTC 2026",
+  "reference": {
+    "source_boot": "/home/abc/WORK/18P/boot.img",
+    "boot_sha256": "eb1c22119e5559fec87ba6a0cefa42a35834692bd0437ae79882f6e320a83650",
+    "kernel_sha256": "b96b9dd3fa4f42dda0a7e8c5576c88382a1293ec6a583898050ab8097f48aa36",
+    "boot_header_version": 4,
+    "boot_properties": {
+      "com.android.build.boot.os_version": "17",
+      "com.android.build.boot.fingerprint": "Xiaomi/hongkong/hongkong:17/CQ2A.260712.001-CP2A.260605.016/OS4.0.32.1.XFRCN:user/release-keys",
+      "com.android.build.boot.security_patch": "2026-09-01"
+    }
+  }
+}

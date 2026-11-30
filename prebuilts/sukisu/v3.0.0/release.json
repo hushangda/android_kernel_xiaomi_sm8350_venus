@@ -1,0 +1,93 @@
+{
+  "project": "SukiSU Nova",
+  "version": "v3.0.0",
+  "kmi": "android17-6.18",
+  "release_url": "https://github.com/SukiSU-Nova/SukiSU-Nova/releases/tag/v3.0.0",
+  "module": {
+    "file": "lkm-aarch64-android17-6.18_kernelsu.ko",
+    "size": 619984,
+    "sha256": "823a82a7a40c46ef3ff19fa3ec58356af794a149399cece09c93ab0ae97d48a2",
+    "url": "https://github.com/SukiSU-Nova/SukiSU-Nova/releases/download/v3.0.0/lkm-aarch64-android17-6.18_kernelsu.ko"
+  },
+  "loader_sha256": "8ccf81d30ba553aae9c66e617e0440fbad3d1ad48c5f046c636566a448ea1763",
+  "ksud_sha256": "61e81ce1d1508e2edbf9bcd2ec7bb5535bd4856f009509194f808631ae2e908f",
+  "abi_profile": "scripts/venus_sukisu_official_abi.json",
+  "note": "Two unmodified official variants are preserved: default manager=35000 (signed APK bundle), release=30000 (standalone release asset). Each is bound to its own ABI profile and original loader; runtime validation is recorded separately.",
+  "default_variant": "manager",
+  "manager_bundle": {
+    "project": "SukiSU Nova",
+    "official_release_tag": "v3.0.0",
+    "official_release_url": "https://github.com/SukiSU-Nova/SukiSU-Nova/releases/tag/v3.0.0",
+    "release_tag_commit": "c60f21b9e00e35e898f8d21e0612465b76b9beec",
+    "variant": "official-signed-manager-arm64-v8a",
+    "kmi": "android17-6.18",
+    "runtime_version": 35000,
+    "uapi_version": 6,
+    "module_full_version": "v3.0.0-a900f6d8@release",
+    "module_build_commit_prefix": "a900f6d8",
+    "apk": {
+      "file": "SukiSU_Nova_v3.0.0_35000-arm64-v8a-release.apk",
+      "sha256": "1202adb835a64d8b3df703da7884a2966f8728c131cffb29fb5f48d31d81ac85",
+      "url": "https://github.com/SukiSU-Nova/SukiSU-Nova/releases/download/v3.0.0/SukiSU_Nova_v3.0.0_35000-arm64-v8a-release.apk",
+      "version_code": 35000,
+      "certificate_sha256": "947ae944f3de4ed4c21a7e4f7953ecf351bfa2b36239da37a34111ad29993eef"
+    },
+    "daemon": {
+      "apk_entry": "lib/arm64-v8a/liblaapkjdiji.so",
+      "sha256": "726f2b42d4c092c3e0222ca9c484e91c0ba71f03690f2ffe5a2041d8f230e187"
+    },
+    "module": {
+      "file": "apk-arm64-v8a/kernelsu.ko",
+      "size": 619984,
+      "sha256": "e92f5a00724cece49b859687c0148c328d630734b0522f8be2174bb0453c4f3e"
+    },
+    "loader": {
+      "file": "apk-arm64-v8a/ksuinit",
+      "size": 644608,
+      "sha256": "e4233a7191565bf2c109107771317aaead8503f7d2eeb2a34badcebef8c0274d"
+    },
+    "abi_profile": "scripts/venus_sukisu_official_apk_abi.json",
+    "extraction": {
+      "method": "Unmodified files from the ramdisk produced by the installed signed APK daemon boot-patch --boot <explicit image> --kmi android17-6.18, without --flash/--module/--init overrides.",
+      "source_image_sha256": "a011d7fb5c44ad02b66df0f8b52a242463c68c24a6af4d1fafa79a98b6d5a7b4",
+      "recorded_packaging_log_sha256": "de80eca31b43a6f93ac55d6ce6a7dd83595c537094c921fe86eeaa5a78056a61",
+      "original_bytes_preserved": true
+    },
+    "reference_reuse": {
+      "standalone_ko_sha256": "823a82a7a40c46ef3ff19fa3ec58356af794a149399cece09c93ab0ae97d48a2",
+      "btf_sections_byte_equal": {
+        ".BTF": true,
+        ".BTF.base": true
+      },
+      "different_instruction_word_count": 4,
+      "different_instruction_words_are_version_immediates": true,
+      "function_entry_prefixes_equal": true,
+      "requires_complete_target_gate_and_runtime_validation": true
+    },
+    "direct_signed_apk_asset_proof": {
+      "apk_sha256": "1202adb835a64d8b3df703da7884a2966f8728c131cffb29fb5f48d31d81ac85",
+      "daemon_sha256": "726f2b42d4c092c3e0222ca9c484e91c0ba71f03690f2ffe5a2041d8f230e187",
+      "checks": [
+        {
+          "file": "kernelsu.ko",
+          "compression": "raw-DEFLATE",
+          "daemon_offset": 1459123,
+          "compressed_bytes": 183158,
+          "uncompressed_bytes": 619984,
+          "sha256": "e92f5a00724cece49b859687c0148c328d630734b0522f8be2174bb0453c4f3e",
+          "exact_bytes_match_repository_asset": true
+        },
+        {
+          "file": "ksuinit",
+          "compression": "raw-DEFLATE",
+          "daemon_offset": 2728579,
+          "compressed_bytes": 353618,
+          "uncompressed_bytes": 644608,
+          "sha256": "e4233a7191565bf2c109107771317aaead8503f7d2eeb2a34badcebef8c0274d",
+          "exact_bytes_match_repository_asset": true
+        }
+      ],
+      "source": "direct decompression of signed APK native executable; no execution or historical log inference required"
+    }
+  }
+}

@@ -1,0 +1,491 @@
+/*
+ * Copyright (c) Xiaomi Technologies Co., Ltd. 2019. All rights reserved.
+ * Copyright (C) 2021 XiaoMi, Inc.
+ *
+ * File name: millet.c
+ * Description: smart frozen control
+ * Author: guchao1@xiaomi.com
+ * Version: 1.0
+ * Date:  2019/11/27
+ */
+
+#define pr_fmt(fmt) "millet: " fmt
+
+#include <linux/kernel.h>
+#include <linux/module.h>
+#include <linux/netlink.h>
+#include <linux/skbuff.h>
+#include <linux/freezer.h>
+#include <net/sock.h>
+#include <linux/ktime.h>
+#include <linux/hrtimer.h>
+#include <linux/proc_fs.h>
+#include <linux/user_namespace.h>
+#include <linux/kstrtox.h>
+#include <linux/seq_file.h>
+#include "millet.h"
+
+unsigned int frozen_uid_min = 10000;
+unsigned long binder_warn_ahead_space = WARN_AHEAD_SPACE;
+static struct millet_sock millet_sk;
+struct proc_dir_entry *millet_rootdir;
+static unsigned int millet_debug;
+module_param(millet_debug, uint, 0644);
+module_param(frozen_uid_min, uint, 0644);
+module_param(binder_warn_ahead_space, ulong, 0644);
+enum MILLET_VERSION millet_v= VERSION_1_0;
+
+static void dump_send_msg(struct millet_data *msg)
+{
+	if (!millet_debug)
+		return;
+
+	pr_info("-----up-report msg-head dump-----\n");
+	if (!msg) {
+		pr_err("msg is NULL");
+		return;
+	}
+
+	pr_info("up msg: %d\n", msg->msg_type);
+	pr_info("up type: %d\n", msg->owner);
+	pr_info("up src_port: 0x%lx\n", msg->src_port);
+	pr_info("up dest_port: 0x%lx\n", msg->dst_port);
+	pr_info("up uid: %d\n", msg->uid);
+}
+
+static void dump_recv_msg(struct millet_userconf *msg)
+{
+	if (!millet_debug)
+		return;
+
+	pr_info("-----recv msg from user-----\n");
+	if (!msg) {
+		pr_err("msg is NULL");
+		return;
+	}
+
+	pr_info("msg: %d\n", msg->msg_type);
+	pr_info("type: %d\n", msg->owner);
+	pr_info("src_port: 0x%lx\n", msg->src_port);
+	pr_info("dest_port: 0x%lx\n", msg->dst_port);
+}
+
+
+int millet_sendto_user(struct task_struct *tsk,
+		struct millet_data *data, struct millet_sock *sk)
+{
+	int ret, msg_len = 0;
+	int monitor, monitor_port = 0;
+	struct sk_buff *skb = NULL;
+	struct nlmsghdr *nlh = NULL;
+	struct millet_data *payload = NULL;
+	struct timespec64 ts;
+
+	if (!millet_is_active())
+		return RET_OK;
+
+	if (!atomic_read(&sk->has_init))
+		return RET_ERR;
+
+	if (!data || !MSG_VALID(data->msg_type) || !TYPE_VALID(data->owner))
+		return -EINVAL;
+
+	monitor = sk->mod[data->owner].monitor;
+	if (!TYPE_VALID(monitor))
+		monitor = data->owner;
+	monitor_port = atomic_read(&sk->mod[monitor].port);
+	if (!monitor_port)
+		return -ENOTCONN;
+
+	msg_len = sizeof(struct millet_data);
+	skb = nlmsg_new(msg_len, GFP_ATOMIC);
+	if (!skb) {
+		pr_err("%s alloc_skb failed! %d\n",
+		       __func__, data->owner);
+		return RET_ERR;
+	}
+
+	nlh = nlmsg_put(skb, 0, 0, 0, msg_len, 0);
+	if (!nlh) {
+		kfree_skb(skb);
+		return RET_ERR;
+	}
+
+	payload = nlmsg_data(nlh);
+	memset(payload, 0, msg_len);
+	memcpy(payload, data, msg_len);
+	payload->src_port = MILLET_KERNEL_ID;
+	payload->dst_port = MILLET_USER_ID;
+	payload->monitor = monitor;
+	ktime_get_ts64(&ts);
+	payload->tm.sec  = ts.tv_sec;
+	payload->tm.nsec = ts.tv_nsec;
+	dump_send_msg(payload);
+
+	ret = nlmsg_unicast(sk->sock, skb, monitor_port);
+	if (ret < 0) {
+		pr_err("nlmsg_unicast failed! %s errno %d\n",
+				__func__, ret);
+		return RET_ERR;
+	} else {
+		if (millet_debug)
+			pr_info("nlmsg_unicast snd msg success to %d\n",
+					monitor_port);
+	}
+
+	/* A positive result distinguishes a sent message from a filtered one. */
+	return 1;
+}
+
+int millet_sendmsg(enum MILLET_TYPE type, struct task_struct *tsk,
+		struct millet_data *data)
+{
+	u64 walltime, timecost;
+	unsigned long flags;
+	int ret = RET_OK;
+
+	if (!millet_is_active())
+		return RET_OK;
+
+	if (!TYPE_VALID(type)) {
+		pr_err("wrong type valid %d\n", type);
+		return RET_ERR;
+	}
+
+	if (!millet_sk.mod[type].send_to) {
+		pr_err("mod %d send_to interface is NULL\n", type);
+		return RET_ERR;
+	}
+
+	walltime = ktime_to_us(ktime_get());
+	ret = millet_sk.mod[type].send_to(tsk, data, &millet_sk);
+	spin_lock_irqsave(&millet_sk.mod[type].lock, flags);
+
+	if (ret < 0) {
+		millet_sk.mod[type].stat.send_fail++;
+	} else if (ret > 0)
+		millet_sk.mod[type].stat.send_suc++;
+
+	timecost = ktime_to_us(ktime_get()) - walltime;
+	millet_sk.mod[type].stat.runtime += timecost;
+	spin_unlock_irqrestore(&millet_sk.mod[type].lock, flags);
+
+	return ret;
+}
+
+static void recv_handler(struct sk_buff *skb)
+{
+	struct millet_userconf *payload = NULL;
+	struct nlmsghdr *nlh = NULL;
+	unsigned int msglen = sizeof(struct millet_userconf);
+	uid_t uid = 0;
+	u32 from = 0;
+
+	if (!skb) {
+		pr_err("recv_handler %s: skb is	NULL!\n", __func__);
+		return;
+	}
+
+	uid = from_kuid_munged(&init_user_ns, NETLINK_CREDS(skb)->uid);
+	if (uid > 1000) {
+		pr_err("uid: %d, permission denied\n", uid);
+		return;
+	}
+
+	if (millet_debug)
+		pr_info("kernel millet receive msg now\n");
+
+	if (unlikely(skb->len < NLMSG_SPACE(0))) {
+		pr_err("msg len is invalid\n");
+		return;
+	}
+
+	nlh = nlmsg_hdr(skb);
+	if (!nlmsg_ok(nlh, skb->len) || nlmsg_len(nlh) < msglen) {
+		pr_err("msg len err %d need %d\n",
+		       nlh->nlmsg_len, NLMSG_SPACE(msglen));
+		return;
+	}
+
+	from = NETLINK_CB(skb).portid;
+	if (!from)
+		return;
+	payload = (struct millet_userconf *) NLMSG_DATA(nlh);
+	if (payload->src_port != MILLET_USER_ID) {
+		pr_err("src_port %lx invalid! from %u need len %d len %d\n",
+		       payload->src_port,
+		       from,
+		       nlh->nlmsg_len,
+		       NLMSG_SPACE(msglen));
+		pr_err("-------invalid msg dump------");
+		dump_recv_msg(payload);
+		pr_err("**current pid %d****\n", current->pid);
+		return;
+	}
+
+	if (payload->dst_port != MILLET_KERNEL_ID) {
+		pr_err("dst_port is %lx not kernel!\n",
+		       payload->dst_port);
+		return;
+	}
+
+	if (!TYPE_VALID(payload->owner)) {
+		pr_err("mod %d is not valid!\n",
+		       payload->owner);
+		return;
+	}
+
+	switch (payload->msg_type) {
+	case LOOPBACK_MSG: {
+		struct millet_data data = {};
+		data.msg_type = LOOPBACK_MSG;
+		data.owner = payload->owner;
+		atomic_set(&millet_sk.mod[payload->owner].port, from);
+		dump_recv_msg(payload);
+		millet_sendto_user(current, &data, &millet_sk);
+		break;
+	}
+
+	case MSG_TO_KERN: {
+		if (millet_sk.mod[payload->owner].recv_from)
+			millet_sk.mod[payload->owner].recv_from(
+				payload, sizeof(struct millet_userconf));
+
+		if (millet_debug)
+			dump_recv_msg(payload);
+		break;
+	}
+
+	default:
+		pr_err("msg type is valid %d\n", payload->msg_type);
+		break;
+	}
+}
+
+static bool millet_match_handshake(struct sk_buff *skb)
+{
+	struct millet_userconf *payload;
+	struct nlmsghdr *nlh;
+	uid_t uid;
+
+	if (!atomic_read(&millet_sk.has_init) || !skb ||
+	    skb->len < NLMSG_SPACE(0))
+		return false;
+
+	uid = from_kuid_munged(&init_user_ns, NETLINK_CREDS(skb)->uid);
+	if (uid > 1000)
+		return false;
+
+	nlh = nlmsg_hdr(skb);
+	if (!nlmsg_ok(nlh, skb->len) ||
+	    nlmsg_len(nlh) < sizeof(*payload))
+		return false;
+
+	payload = nlmsg_data(nlh);
+	return TYPE_VALID(payload->owner) &&
+	       payload->msg_type == LOOPBACK_MSG &&
+	       payload->src_port == MILLET_USER_ID &&
+	       payload->dst_port == MILLET_KERNEL_ID;
+}
+
+static const struct vendor_freezer_backend_ops millet_backend_ops = {
+	.backend = VENDOR_FREEZER_MILLET,
+	.name = "millet",
+	.match_handshake = millet_match_handshake,
+	.receive = recv_handler,
+};
+
+static int millet_sock_show(struct seq_file *m, void *v)
+{
+	int i;
+	unsigned long flags;
+	u64 send_suc[MILLET_TYPES_NUM];
+	u64 send_fail[MILLET_TYPES_NUM];
+	u64 runtime[MILLET_TYPES_NUM];
+	u64 total_send_suc, total_send_fail, total_runtime;
+
+	memset(send_suc, 0, sizeof(u64) * MILLET_TYPES_NUM);
+	memset(send_fail, 0, sizeof(u64) * MILLET_TYPES_NUM);
+	memset(runtime, 0, sizeof(u64) * MILLET_TYPES_NUM);
+
+	for (i = O_TYPE + 1; i < MILLET_TYPES_NUM; i++) {
+		spin_lock_irqsave(&millet_sk.mod[i].lock, flags);
+		send_suc[i] = millet_sk.mod[i].stat.send_suc;
+		send_fail[i] = millet_sk.mod[i].stat.send_fail;
+		runtime[i] = millet_sk.mod[i].stat.runtime;
+		spin_unlock_irqrestore(&millet_sk.mod[i].lock, flags);
+	}
+
+	total_send_suc = total_send_fail = total_runtime = 0;
+	seq_printf(m, "-----------------------------\n\n");
+	for (i = O_TYPE + 1; i < MILLET_TYPES_NUM; i++) {
+		if (!send_suc[i] && !send_fail[i])
+			continue;
+
+		total_send_suc += send_suc[i];
+		total_send_fail += send_fail[i];
+		total_runtime += runtime[i];
+
+		seq_printf(m, "name: %s mod id %d:\n",
+		           millet_sk.mod[i].name, i);
+		seq_printf(m, "send suc: %llu\n", send_suc[i]);
+		seq_printf(m, "send fail: %llu\n", send_fail[i]);
+		seq_printf(m, "runtime: %llu us\n\n", runtime[i]);
+
+	}
+
+	seq_printf(m, "---------total info--------------------\n");
+	seq_printf(m, "send_suc: %llu\n", total_send_suc);
+	seq_printf(m, "send_fail: %llu\n", total_send_fail);
+	seq_printf(m, "runtime: %llu us\n", total_runtime);
+	return 0;
+}
+
+static int millet_stat_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, millet_sock_show, NULL);
+}
+
+static void stat_reset(void)
+{
+	int i;
+	unsigned long flags;
+
+	for (i = O_TYPE + 1; i < MILLET_TYPES_NUM; i++) {
+		spin_lock_irqsave(&millet_sk.mod[i].lock, flags);
+		millet_sk.mod[i].stat.send_suc = 0;
+		millet_sk.mod[i].stat.send_fail = 0;
+		millet_sk.mod[i].stat.runtime = 0;
+		spin_unlock_irqrestore(&millet_sk.mod[i].lock, flags);
+	}
+}
+
+static ssize_t millet_stat_write(struct file *filp,
+		const char __user *buf, size_t count, loff_t *f_ops)
+{
+	int value, ret;
+
+	ret = kstrtoint_from_user(buf, count, 10, &value);
+	if (ret)
+		return ret;
+	if (value != 1)
+		return -EINVAL;
+	stat_reset();
+	return count;
+}
+
+static const struct proc_ops millet_proc_fops = {
+	.proc_open = millet_stat_open,
+	.proc_read = seq_read,
+	.proc_write = millet_stat_write,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
+static int millet_version_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "%d\n", millet_v);
+	return 0;
+}
+
+static int millet_version_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, millet_version_show, NULL);
+}
+
+static const struct proc_ops millet_version_fops = {
+	.proc_open = millet_version_open,
+	.proc_read = seq_read,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
+int register_millet_hook(int type, recv_hook recv_from,
+		send_hook send_to, init_hook init)
+{
+	if (!TYPE_VALID(type))
+		return -EINVAL;
+	if (millet_sk.mod[type].init || millet_sk.mod[type].recv_from ||
+	    millet_sk.mod[type].send_to)
+		return -EEXIST;
+
+	millet_sk.mod[type].recv_from = recv_from;
+	millet_sk.mod[type].send_to = send_to;
+	millet_sk.mod[type].init = init;
+	return 0;
+}
+
+int unregister_millet_hook(int type)
+{
+	if (!TYPE_VALID(type)) {
+		pr_err("%s: type is invalid! %d\n",
+		       __func__, type);
+		return RET_ERR;
+	}
+
+	millet_sk.mod[type].recv_from = NULL;
+	millet_sk.mod[type].send_to = NULL;
+	millet_sk.mod[type].init = NULL;
+	return RET_OK;
+}
+
+static int __init millet_init(void)
+{
+	int ret;
+	struct proc_dir_entry *millet_stat_entry = NULL;
+	struct proc_dir_entry *millet_version_entry = NULL;
+	static const enum MILLET_TYPE required[] = {
+		SIG_TYPE, BINDER_TYPE, BINDER_ST_TYPE, PKG_TYPE, HANDSHK_TYPE,
+	};
+	int i;
+
+	/* Do not advertise a working transport if an event backend failed. */
+	for (i = 0; i < ARRAY_SIZE(required); i++) {
+		if (!millet_sk.mod[required[i]].init ||
+		    !millet_sk.mod[required[i]].send_to) {
+			pr_err("event backend %d unavailable\n", required[i]);
+			return -ENODEV;
+		}
+	}
+
+	for (i = O_TYPE + 1; i < MILLET_TYPES_NUM; i++) {
+		atomic_set(&millet_sk.mod[i].port, 0);
+		spin_lock_init(&millet_sk.mod[i].lock);
+		if (millet_sk.mod[i].init)
+			millet_sk.mod[i].init(&millet_sk);
+
+		strscpy(millet_sk.mod[i].name, NAME_ARRAY[i], NAME_MAXLEN);
+	}
+
+	ret = vendor_freezer_register_backend(&millet_backend_ops,
+					      &millet_sk.sock);
+	if (ret) {
+		pr_err("%s: register protocol 29 backend failed: %d\n",
+		       __func__, ret);
+		atomic_set(&millet_sk.has_init, 0);
+		return ret;
+	}
+
+	atomic_set(&millet_sk.has_init, 1);
+	pr_info("protocol 29/31 backend registered\n");
+	millet_rootdir = proc_mkdir("millet", NULL);
+	if (!millet_rootdir)
+		pr_err("create /proc/millet failed\n");
+	else {
+		millet_stat_entry = proc_create("millet_stat",
+			0644, millet_rootdir, &millet_proc_fops);
+		if (!millet_stat_entry)
+			pr_err("create millet stat failed\n");
+
+		millet_version_entry = proc_create("version",
+			0644, millet_rootdir, &millet_version_fops);
+		if (!millet_version_entry)
+			pr_err("create millet version failed\n");
+	}
+
+	return RET_OK;
+}
+
+late_initcall(millet_init);
+
+MODULE_LICENSE("GPL");

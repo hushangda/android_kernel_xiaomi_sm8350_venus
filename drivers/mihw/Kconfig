@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0
+config MILLET
+	bool "Xiaomi MILLET freezer notifications"
+	depends on ARCH_LAHAINA && ANDROID && ANDROID_BINDER_IPC
+	depends on ANDROID_VENDOR_HOOKS && CGROUPS
+	depends on NETFILTER && INET && IPV6 && SYSFS && PROC_FS
+	select ANDROID_VENDOR_FREEZER_COMPAT
+	default n
+	help
+	  Provide Xiaomi's protocol-29 handshake, Binder state queries and
+	  Binder, signal and network notifications for its userspace freezer.
+	  The shared router selects this backend only after a valid MILLET
+	  handshake. Freezing and permissions remain with the cgroup core.

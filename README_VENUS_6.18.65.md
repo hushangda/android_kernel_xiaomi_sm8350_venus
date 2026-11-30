@@ -1,0 +1,56 @@
+# Xiaomi Mi 11 (venus / SM8350) Linux 6.18.65 kernel source
+
+This directory is a full filesystem snapshot of the verified Venus 6.18.65 working tree. It includes the complete kernel source, vendor/BSP adaptation files, build scripts, pinned SukiSU prebuilts, and the KernelSU source snapshot.
+
+## Source identity
+
+- Device: Xiaomi Mi 11, codename `venus`, Qualcomm SM8350
+- Linux source version: `6.18.65`
+- Source worktree branch at snapshot time: `codex/venus-6.18.65`
+- Source worktree commit at snapshot time: `3d3248045d37bc2f982140906716924aa0970774`
+- KernelSU submodule snapshot: `b34a3c98b027c21e1e12aee21122b9115657296e`
+- Target boot identity is intentionally separate from the source version. The verified build displays the selected Android 17 / 6.18.21 vendor-compatible UTS identity while the actual source version remains 6.18.65.
+
+## Important implementation notes
+
+- MEMLAT supports real hardware PMU events. The load/cpufreq fallback remains in source as a fail-safe only; the verified runtime with the companion KSU SELinux policy produced real non-zero instruction and memory counters and did not enter fallback mode.
+- The KGSL/SMMU power vote is scoped to the KGSL map/unmap transaction. Do not reintroduce the experimental global 20 ms / 1 ms delayed SMMU power-off experiments; they caused GPU CX power-off timing issues.
+- The companion KernelSU module `venus_memlat_pmu_policy-v1.0.0.zip` contains the narrow SELinux rule `allow kernel kernel perf_event cpu` and is archived separately with the device-test records.
+- This source snapshot does not contain the external build output directory. The verified `.config` and build identity / SukiSU ABI profiles are copied into `configs/`.
+
+## Toolchain
+
+Use Android NDK r29 LLVM toolchain (Clang 21.0.0) and pahole v1.30:
+
+```bash
+export TOOLCHAIN_BIN=/home/abc/Android/Sdk/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin
+export PAHOLE=/home/abc/sm8350-ack-port/venus-6.18.65/toolchains/pahole-v1.30/bin/pahole
+```
+
+The exact host paths above describe the original build machine. Adjust them if this tree is moved.
+
+## Build using the verified configuration
+
+```bash
+cd /home/abc/venus-6.18.65-clean
+mkdir -p /home/abc/venus-6.18.65-clean-out
+cp configs/venus_6.18.65_verified.config /home/abc/venus-6.18.65-clean-out/.config
+TOOLCHAIN_BIN="$TOOLCHAIN_BIN" OUT_DIR=/home/abc/venus-6.18.65-clean-out \
+PAHOLE="$PAHOLE" SUKISU_LKM_MODE=official SUKISU_OFFICIAL_VARIANT=manager \
+VENUS_BUILD_IDENTITY="$PWD/configs/venus_18p_build_identity.json" \
+REUSE_CONFIG=1 JOBS=24 bash ./build_venus_bsp618.sh
+```
+
+`build_venus_bsp618.sh` requires the source version to be exactly `6.18.65`. The pinned official SukiSU module is verified against the ABI profile during the build.
+
+## Verified build artifact provenance
+
+The final tested kernel artifacts and logs remain in:
+
+`/home/abc/sm8350-ack-port/venus-6.18.65/device-test/cpu-gpu-fix-20261130/memlat-fallback/`
+
+The final kernel Image.gz SHA-256 is recorded in `FINAL_BUILD_PROVENANCE.json` in this directory.
+
+## Safety
+
+This is a source snapshot, not a flash script. No boot/vendor_boot/dtbo/vbmeta partitions are modified by copying or building this source.

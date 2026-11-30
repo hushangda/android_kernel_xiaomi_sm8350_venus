@@ -1,0 +1,34 @@
+config TOUCHSCREEN_ST_FTS_V521_SPI
+	tristate "ST FTS V521 I2C Touchscreen"
+	depends on I2C
+	help
+	  Say Y here if you have ST FTS series I2C touchscreen.
+
+	  If unsure, say N.
+
+	  To compile this driver as a module, choose M here: the
+
+config TOUCHSCREEN_ST_FTS_V521_SPI_K2
+	bool "Xiaomi K2 SALIX touchscreen variant"
+	depends on TOUCHSCREEN_ST_FTS_V521_SPI
+	default n
+	help
+	  Select the SALIX variant (hardware ID bytes 0x36, 0x39) used by
+	  Xiaomi K2 / Venus and its fts_touch_spi_k2 vendor driver. This selects
+	  the matching flash geometry, SPI pin configuration and flash timings.
+	  Leave disabled for SALIXP (hardware ID bytes 0x36, 0x40).
+
+config TOUCHSCREEN_ST_FTS_V521_SPI_K2_AUTO_UPDATE
+	bool "Allow automatic K2 touchscreen flash updates"
+	depends on TOUCHSCREEN_ST_FTS_V521_SPI_K2
+	default n
+	help
+	  Allow boot initialization and raw-mode feature changes to program
+	  the controller's nonvolatile firmware and calibration data. Writes persist
+	  even when the kernel is started temporarily with fastboot boot.
+
+	  When disabled, boot only loads and validates the selected firmware
+	  file and starts sensing using the existing controller firmware.
+	  Automatic flash retries, CRC recovery and calibration writes are
+	  skipped. Raw-mode requests requiring a firmware replacement are
+	  rejected. Explicit maintenance interfaces remain available.
