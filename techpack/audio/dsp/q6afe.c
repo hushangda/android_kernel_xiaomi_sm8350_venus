@@ -3830,7 +3830,7 @@ done:
 static struct cal_block_data *afe_find_cal(int cal_index, int port_id)
 {
 	struct list_head *ptr, *next;
-	struct cal_block_data *cal_block = NULL;
+	struct cal_block_data *cal_block = NULL, *empty = NULL;
 	struct audio_cal_info_afe *afe_cal_info = NULL;
 	int afe_port_index = q6audio_get_port_index(port_id);
 
@@ -3845,8 +3845,7 @@ static struct cal_block_data *afe_find_cal(int cal_index, int port_id)
 	list_for_each_safe(ptr, next,
 			   &this_afe.cal_data[cal_index]->cal_blocks) {
 		cal_block = list_entry(ptr, struct cal_block_data, list);
-		if (!cal_block->cal_info || !cal_block->cal_data.size ||
-		    cal_utils_is_cal_stale(cal_block))
+		if (!cal_block->cal_info || cal_utils_is_cal_stale(cal_block))
 			continue;
 		afe_cal_info = cal_block->cal_info;
 		pr_debug("%s: acdb_id %d dev_acdb_id %d sample_rate %d afe_sample_rates %d\n",
@@ -3858,23 +3857,26 @@ static struct cal_block_data *afe_find_cal(int cal_index, int port_id)
 		     this_afe.dev_acdb_id[afe_port_index]) &&
 		    (afe_cal_info->sample_rate ==
 		     this_afe.afe_sample_rates[afe_port_index])) {
-			pr_debug("%s: cal block is a match, size is %zd\n",
-				 __func__, cal_block->cal_data.size);
-			goto exit;
+			if (cal_block->cal_data.size)
+				goto exit;
+			if (!empty)
+				empty = cal_block;
 		}
 	}
-	cal_block = NULL;
+	cal_block = empty;
 
 exit:
 	return cal_block;
 }
 
-static int send_afe_cal_type(int cal_index, int port_id)
+static int send_afe_cal_type(int cal_index, int port_id, bool *table_absent)
 {
 	struct cal_block_data		*cal_block = NULL;
 	int ret;
 	int afe_port_index = q6audio_get_port_index(port_id);
 
+	if (table_absent)
+		*table_absent = false;
 	pr_debug("%s: cal_index is %d\n", __func__, cal_index);
 
 	if (this_afe.cal_data[cal_index] == NULL) {
@@ -3895,30 +3897,40 @@ static int send_afe_cal_type(int cal_index, int port_id)
 	pr_debug("%s: dev_acdb_id[%d] is %d\n",
 			__func__, afe_port_index,
 			this_afe.dev_acdb_id[afe_port_index]);
-	if (((cal_index == AFE_COMMON_RX_CAL) ||
-	     (cal_index == AFE_COMMON_TX_CAL) ||
-	     (cal_index == AFE_LSM_TX_CAL)) &&
-	    (this_afe.dev_acdb_id[afe_port_index] > 0))
+	if (cal_index == AFE_COMMON_RX_CAL ||
+	    cal_index == AFE_COMMON_TX_CAL || cal_index == AFE_LSM_TX_CAL) {
+		if (this_afe.dev_acdb_id[afe_port_index] <= 0) {
+			ret = -ENOENT;
+			pr_debug("%s: no ACDB device assigned to port=0x%x cal=%d\n",
+				 __func__, port_id, cal_index);
+			goto unlock;
+		}
 		cal_block = afe_find_cal(cal_index, port_id);
-	else
-		cal_block = cal_utils_get_only_cal_block(
-				this_afe.cal_data[cal_index]);
+	} else {
+		cal_block = cal_utils_get_only_cal_block(this_afe.cal_data[cal_index]);
+	}
 
-	if (!cal_block || !cal_block->cal_data.size ||
-	    cal_utils_is_cal_stale(cal_block)) {
-		/* The legacy common-TX lookup may miss on an LSM-only port.
-		 * Keep the real error for the caller's LSM fallback.
-		 */
+	if (!cal_block || cal_utils_is_cal_stale(cal_block)) {
+		if (table_absent)
+			*table_absent = true;
 		if (cal_index == AFE_COMMON_TX_CAL && q6afe_is_afe_lsm_port(port_id))
-			pr_debug("%s: common TX absent; try LSM port=0x%x acdb=%d rate=%u\n",
-				 __func__, port_id, this_afe.dev_acdb_id[afe_port_index],
-				 this_afe.afe_sample_rates[afe_port_index]);
+			pr_debug("%s: common TX absent; try exact LSM key\n", __func__);
 		else
-			pr_err_ratelimited("%s: no fresh cal index=%d port=0x%x acdb=%d rate=%u\n",
-				__func__, cal_index, port_id,
-				this_afe.dev_acdb_id[afe_port_index],
-				this_afe.afe_sample_rates[afe_port_index]);
+			pr_warn_ratelimited("%s: no matching fresh cal index=%d port=0x%x acdb=%d rate=%u\n",
+					    __func__, cal_index, port_id,
+					    this_afe.dev_acdb_id[afe_port_index],
+					    this_afe.afe_sample_rates[afe_port_index]);
 		ret = -ENOENT;
+		goto unlock;
+	}
+	if (!cal_block->cal_data.size) {
+		if (table_absent)
+			*table_absent = true;
+		pr_info_ratelimited("%s: empty ACDB payload index=%d port=0x%x acdb=%d rate=%u; keeping DSP topology defaults\n",
+				   __func__, cal_index, port_id,
+				   this_afe.dev_acdb_id[afe_port_index],
+				   this_afe.afe_sample_rates[afe_port_index]);
+		ret = -ENODATA;
 		goto unlock;
 	}
 
@@ -3928,7 +3940,6 @@ static int send_afe_cal_type(int cal_index, int port_id)
 	if (ret) {
 		pr_err("%s: Remap_cal_data failed for cal %d!\n",
 			__func__, cal_index);
-		ret = -EINVAL;
 		goto unlock;
 	}
 	ret = afe_send_cal_block(port_id, cal_block);
@@ -3952,17 +3963,17 @@ done:
 
 static void afe_send_cal(u16 port_id)
 {
-	int ret;
+	bool table_absent;
 
 	pr_debug("%s: port_id=0x%x\n", __func__, port_id);
 
 	if (afe_get_port_type(port_id) == MSM_AFE_PORT_TYPE_TX) {
 		afe_send_cal_spkr_prot_tx(port_id);
-		ret = send_afe_cal_type(AFE_COMMON_TX_CAL, port_id);
-		if (ret < 0 && q6afe_is_afe_lsm_port(port_id))
-			send_afe_cal_type(AFE_LSM_TX_CAL, port_id);
+		send_afe_cal_type(AFE_COMMON_TX_CAL, port_id, &table_absent);
+		if (table_absent && q6afe_is_afe_lsm_port(port_id))
+			send_afe_cal_type(AFE_LSM_TX_CAL, port_id, NULL);
 	} else if (afe_get_port_type(port_id) == MSM_AFE_PORT_TYPE_RX) {
-		send_afe_cal_type(AFE_COMMON_RX_CAL, port_id);
+		send_afe_cal_type(AFE_COMMON_RX_CAL, port_id, NULL);
 		afe_send_cal_spkr_prot_rx(port_id);
 	}
 }
@@ -4737,7 +4748,7 @@ static int afe_aanc_start(uint16_t tx_port_id, uint16_t rx_port_id)
 			__func__, ret);
 		goto fail_cmd;
 	}
-	send_afe_cal_type(AFE_AANC_CAL, tx_port_id);
+	send_afe_cal_type(AFE_AANC_CAL, tx_port_id, NULL);
 
 fail_cmd:
 	return ret;
@@ -6663,8 +6674,12 @@ static int __afe_port_start(u16 port_id, union afe_port_config *afe_config,
 			if ((q6core_get_avcs_api_version_per_service(
 				APRV2_IDS_SERVICE_ID_ADSP_CORE_V) >=
 						AVCS_API_VERSION_V5)) {
+				pr_info_ratelimited("%s: encoder load begin port=%#x codec=%#x rate=%u\n",
+						    __func__, port_id, codec_format, rate);
 				ret = q6afe_load_avcs_modules(2, port_id,
 					ENCODER_CASE, codec_format);
+				pr_info_ratelimited("%s: encoder load end port=%#x ret=%d\n",
+						    __func__, port_id, ret);
 				if (ret < 0) {
 					pr_err("%s:encoder load for port 0x%x failed %d\n",
 						__func__, port_id, ret);
@@ -6672,11 +6687,15 @@ static int __afe_port_start(u16 port_id, union afe_port_config *afe_config,
 				}
 			}
 
+			pr_info_ratelimited("%s: encoder configure begin port=%#x codec=%#x rate=%u\n",
+					    __func__, port_id, codec_format, rate);
 			ret = q6afe_send_enc_config(port_id, enc_cfg,
 						    codec_format, *afe_config,
 						    afe_in_channels,
 						    afe_in_bit_width,
 						    scrambler_mode, mono_mode);
+			pr_info_ratelimited("%s: encoder configure end port=%#x ret=%d\n",
+					    __func__, port_id, ret);
 			if (ret) {
 				pr_err("%s: AFE encoder config for port 0x%x failed %d\n",
 					__func__, port_id, ret);

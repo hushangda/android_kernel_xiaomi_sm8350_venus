@@ -105,8 +105,11 @@ static void btfm_slim_dai_shutdown(struct snd_pcm_substream *substream,
 	struct btfmslim_ch *ch;
 	uint8_t rxport, grp = false, nchan = 1;
 
-	BTFMSLIM_DBG("dai->name: %s, dai->id: %d, substream->runtime->rate: %d", dai->name,
-		dai->id, substream->runtime->rate);
+	if (!btfmslim || dai->id < 0 || dai->id >= BTFM_SLIM_NUM_CODEC_DAIS)
+		return;
+	/* 5.4 used dai->rate, never the optional DPCM FE runtime. */
+	BTFMSLIM_DBG("dai=%s id=%d rate=%u", dai->name, dai->id,
+		     READ_ONCE(btfmslim->dai_rate[dai->id]));
 
 	switch (dai->id) {
 	case BTFM_FM_SLIM_TX:
@@ -141,7 +144,11 @@ static void btfm_slim_dai_shutdown(struct snd_pcm_substream *substream,
 		return;
 	}
 
+	/* Preserve the actual DAI rate for the legacy 44.1/88.2k removal path. */
+	if (READ_ONCE(btfmslim->dai_rate[dai->id]))
+		btfmslim->sample_rate = READ_ONCE(btfmslim->dai_rate[dai->id]);
 	btfm_slim_disable_ch(btfmslim, ch, rxport, grp, nchan);
+	WRITE_ONCE(btfmslim->dai_rate[dai->id], 0);
 	btfm_slim_hw_deinit(btfmslim);
 }
 
@@ -149,6 +156,14 @@ static int btfm_slim_dai_hw_params(struct snd_pcm_substream *substream,
 			    struct snd_pcm_hw_params *params,
 			    struct snd_soc_dai *dai)
 {
+	struct btfmslim *btfmslim = dai->dev->platform_data;
+	unsigned int rate = params_rate(params);
+
+	if (!btfmslim || dai->id < 0 || dai->id >= BTFM_SLIM_NUM_CODEC_DAIS ||
+	    !rate)
+		return -EINVAL;
+
+	WRITE_ONCE(btfmslim->dai_rate[dai->id], rate);
 	BTFMSLIM_DBG("dai->name = %s DAI-ID %x rate %d num_ch %d",
 		dai->name, dai->id, params_rate(params),
 		params_channels(params));
@@ -163,14 +178,19 @@ static int btfm_slim_dai_prepare(struct snd_pcm_substream *substream,
 	struct btfmslim *btfmslim = dai->dev->platform_data;
 	struct btfmslim_ch *ch;
 	uint8_t rxport, grp = false, nchan = 1;
+	unsigned int rate;
 
 	bt_soc_enable_status = 0;
 
-	BTFMSLIM_DBG("dai->name: %s, dai->id: %d, substream->runtime->rate: %d", dai->name,
-		dai->id, substream->runtime->rate);
+	if (!btfmslim || dai->id < 0 || dai->id >= BTFM_SLIM_NUM_CODEC_DAIS)
+		return -EINVAL;
+	rate = READ_ONCE(btfmslim->dai_rate[dai->id]);
+	if (!rate)
+		return -EINVAL;
 
-	/* save sample rate */
-	btfmslim->sample_rate = substream->runtime->rate;
+	BTFMSLIM_INFO("dai=%s BE rate=%u", dai->name, rate);
+	/* The legacy slave register programming uses this rate. */
+	btfmslim->sample_rate = rate;
 
 	switch (dai->id) {
 	case BTFM_FM_SLIM_TX:
@@ -205,7 +225,7 @@ static int btfm_slim_dai_prepare(struct snd_pcm_substream *substream,
 		return ret;
 	}
 
-	ret = btfm_slim_enable_ch(btfmslim, ch, rxport, substream->runtime->rate, grp, nchan);
+	ret = btfm_slim_enable_ch(btfmslim, ch, rxport, rate, grp, nchan);
 
 	/* save the enable channel status */
 	if (ret == 0)

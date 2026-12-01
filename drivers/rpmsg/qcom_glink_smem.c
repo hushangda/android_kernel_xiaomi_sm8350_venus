@@ -82,8 +82,14 @@ static size_t glink_smem_rx_avail(struct qcom_glink_pipe *np)
 		pipe->native.length = len;
 	}
 
-	head = le32_to_cpu(*pipe->head);
-	tail = le32_to_cpu(*pipe->tail);
+	head = le32_to_cpu(READ_ONCE(*pipe->head));
+	tail = le32_to_cpu(READ_ONCE(*pipe->tail));
+	if (head >= pipe->native.length || tail >= pipe->native.length) {
+		dev_err_ratelimited(&pipe->smem->dev,
+			"invalid FIFO indices: head=%u tail=%u length=%zu\n",
+			head, tail, pipe->native.length);
+		return 0;
+	}
 
 	if (head < tail)
 		return pipe->native.length - tail + head;
@@ -98,7 +104,12 @@ static void glink_smem_rx_peek(struct qcom_glink_pipe *np,
 	size_t len;
 	u32 tail;
 
-	tail = le32_to_cpu(*pipe->tail);
+	tail = le32_to_cpu(READ_ONCE(*pipe->tail));
+	if (tail >= pipe->native.length || offset >= pipe->native.length ||
+	    count > pipe->native.length) {
+		memset(data, 0, count);
+		return;
+	}
 	tail += offset;
 	if (tail >= pipe->native.length)
 		tail -= pipe->native.length;
@@ -124,13 +135,17 @@ static void glink_smem_rx_advance(struct qcom_glink_pipe *np,
 	struct glink_smem_pipe *pipe = to_smem_pipe(np);
 	u32 tail;
 
-	tail = le32_to_cpu(*pipe->tail);
+	tail = le32_to_cpu(READ_ONCE(*pipe->tail));
+	if (tail >= pipe->native.length || count > pipe->native.length)
+		return;
 
 	tail += count;
 	if (tail >= pipe->native.length)
 		tail -= pipe->native.length;
 
-	*pipe->tail = cpu_to_le32(tail);
+	/* Publish consumed data only after the FIFO reads are complete. */
+	mb();
+	WRITE_ONCE(*pipe->tail, cpu_to_le32(tail));
 }
 
 static size_t glink_smem_tx_avail(struct qcom_glink_pipe *np)
@@ -140,8 +155,14 @@ static size_t glink_smem_tx_avail(struct qcom_glink_pipe *np)
 	u32 tail;
 	u32 avail;
 
-	head = le32_to_cpu(*pipe->head);
-	tail = le32_to_cpu(*pipe->tail);
+	head = le32_to_cpu(READ_ONCE(*pipe->head));
+	tail = le32_to_cpu(READ_ONCE(*pipe->tail));
+	if (head >= pipe->native.length || tail >= pipe->native.length) {
+		dev_err_ratelimited(&pipe->smem->dev,
+			"invalid FIFO indices: head=%u tail=%u length=%zu\n",
+			head, tail, pipe->native.length);
+		return 0;
+	}
 
 	if (tail <= head)
 		avail = pipe->native.length - head + tail;
@@ -162,6 +183,8 @@ static unsigned int glink_smem_tx_write_one(struct glink_smem_pipe *pipe,
 {
 	size_t len;
 
+	if (head >= pipe->native.length || count >= pipe->native.length)
+		return head;
 	len = min_t(size_t, count, pipe->native.length - head);
 	if (len)
 		memcpy(pipe->fifo + head, data, len);
@@ -183,7 +206,10 @@ static void glink_smem_tx_write(struct qcom_glink_pipe *glink_pipe,
 	struct glink_smem_pipe *pipe = to_smem_pipe(glink_pipe);
 	unsigned int head;
 
-	head = le32_to_cpu(*pipe->head);
+	head = le32_to_cpu(READ_ONCE(*pipe->head));
+	if (head >= pipe->native.length || hlen >= pipe->native.length ||
+	    dlen >= pipe->native.length - hlen)
+		return;
 
 	head = glink_smem_tx_write_one(pipe, head, hdr, hlen);
 	head = glink_smem_tx_write_one(pipe, head, data, dlen);
@@ -196,7 +222,7 @@ static void glink_smem_tx_write(struct qcom_glink_pipe *glink_pipe,
 	/* Ensure ordering of fifo and head update */
 	wmb();
 
-	*pipe->head = cpu_to_le32(head);
+	WRITE_ONCE(*pipe->head, cpu_to_le32(head));
 }
 
 static void glink_smem_tx_kick(struct qcom_glink_pipe *glink_pipe)

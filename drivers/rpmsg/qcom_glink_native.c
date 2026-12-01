@@ -21,6 +21,7 @@
 #include <linux/suspend.h>
 #include <linux/workqueue.h>
 #include <linux/mailbox_client.h>
+#include <soc/qcom/subsystem_notif.h>
 
 #include "rpmsg_internal.h"
 #include "qcom_glink_native.h"
@@ -128,6 +129,8 @@ struct qcom_glink {
 	bool sent_read_notify;
 
 	bool abort_tx;
+	bool early_notif_registered;
+	struct workqueue_struct *intent_wq;
 };
 
 enum {
@@ -184,6 +187,7 @@ struct glink_channel {
 	struct idr riids;
 	struct work_struct intent_work;
 	struct list_head done_intents;
+	bool intent_work_active;
 
 	struct glink_core_rx_intent *buf;
 	int buf_offset;
@@ -351,18 +355,23 @@ static int qcom_glink_tx(struct qcom_glink *glink,
 			 const void *hdr, size_t hlen,
 			 const void *data, size_t dlen, bool wait)
 {
-	unsigned int tlen = hlen + dlen;
+	size_t tlen;
+	long wait_ret;
 	unsigned long flags;
 	int ret = 0;
 
-	/* Reject packets that are too big */
+	/* FIFO head is published on an 8-byte boundary. */
+	if (hlen >= glink->tx_pipe->length ||
+	    dlen >= glink->tx_pipe->length - hlen)
+		return -EINVAL;
+	tlen = ALIGN(hlen + dlen, 8);
 	if (tlen >= glink->tx_pipe->length)
 		return -EINVAL;
 
 	spin_lock_irqsave(&glink->tx_lock, flags);
 
-	if (glink->abort_tx) {
-		ret = -EIO;
+	if (READ_ONCE(glink->abort_tx)) {
+		ret = -ECONNRESET;
 		goto out;
 	}
 
@@ -372,8 +381,8 @@ static int qcom_glink_tx(struct qcom_glink *glink,
 			goto out;
 		}
 
-		if (glink->abort_tx) {
-			ret = -EIO;
+		if (READ_ONCE(glink->abort_tx)) {
+			ret = -ECONNRESET;
 			goto out;
 		}
 
@@ -385,13 +394,23 @@ static int qcom_glink_tx(struct qcom_glink *glink,
 		/* Wait without holding the tx_lock */
 		spin_unlock_irqrestore(&glink->tx_lock, flags);
 
-		wait_event_timeout(glink->tx_avail_notify,
-				   qcom_glink_tx_avail(glink) >= tlen, 10 * HZ);
+		wait_ret = wait_event_timeout(glink->tx_avail_notify,
+				qcom_glink_tx_avail(glink) >= tlen ||
+				READ_ONCE(glink->abort_tx), 10 * HZ);
 
 		spin_lock_irqsave(&glink->tx_lock, flags);
-
+		if (READ_ONCE(glink->abort_tx)) {
+			ret = -ECONNRESET;
+			goto out;
+		}
 		if (qcom_glink_tx_avail(glink) >= tlen)
 			glink->sent_read_notify = false;
+		else if (!wait_ret) {
+			glink->sent_read_notify = false;
+			ret = -ETIMEDOUT;
+			dev_err_ratelimited(glink->dev, "TX FIFO wait timed out\n");
+			goto out;
+		}
 	}
 
 	qcom_glink_tx_write(glink, hdr, hlen, data, dlen);
@@ -559,44 +578,58 @@ static void qcom_glink_send_close_ack(struct qcom_glink *glink,
 	qcom_glink_tx(glink, &req, sizeof(req), NULL, 0, true);
 }
 
+/*
+ * Restore the downstream 5.4 RX_DONE fast path: return an intent from
+ * receive context when TX has space. A dedicated ADSP queue handles the
+ * exceptional blocking case. Keep the current RPMSG and trace ABI.
+ */
+static int qcom_glink_send_rx_done(struct qcom_glink *glink,
+				 struct glink_channel *channel,
+				 struct glink_core_rx_intent *intent,
+				 bool wait)
+{
+	struct glink_msg_hdr cmd;
+	u32 iid = intent->id;
+	bool reuse = intent->reuse;
+
+	cmd.cmd = cpu_to_le16(reuse ? GLINK_CMD_RX_DONE_W_REUSE :
+				    GLINK_CMD_RX_DONE);
+	cmd.param1 = cpu_to_le16(channel->lcid);
+	cmd.param2 = cpu_to_le32(iid);
+	trace_qcom_glink_cmd_rx_done_tx(glink->label, channel->name,
+				      channel->lcid, channel->rcid, iid, reuse);
+	return qcom_glink_tx(glink, &cmd, sizeof(cmd), NULL, 0, wait);
+}
+
 static void qcom_glink_rx_done_work(struct work_struct *work)
 {
 	struct glink_channel *channel = container_of(work, struct glink_channel,
 						     intent_work);
 	struct qcom_glink *glink = channel->glink;
-	struct glink_core_rx_intent *intent, *tmp;
-	struct {
-		u16 id;
-		u16 lcid;
-		u32 liid;
-	} __packed cmd;
-
-	unsigned int cid = channel->lcid;
-	unsigned int iid;
-	bool reuse;
+	struct glink_core_rx_intent *intent;
 	unsigned long flags;
+	bool reuse;
+	int ret;
 
 	spin_lock_irqsave(&channel->intent_lock, flags);
-	list_for_each_entry_safe(intent, tmp, &channel->done_intents, node) {
-		list_del(&intent->node);
-		spin_unlock_irqrestore(&channel->intent_lock, flags);
-		iid = intent->id;
+	channel->intent_work_active = true;
+	while (!list_empty(&channel->done_intents)) {
+		intent = list_first_entry(&channel->done_intents,
+					  struct glink_core_rx_intent, node);
+		list_del_init(&intent->node);
 		reuse = intent->reuse;
-
-		cmd.id = reuse ? GLINK_CMD_RX_DONE_W_REUSE : GLINK_CMD_RX_DONE;
-		cmd.lcid = cid;
-		cmd.liid = iid;
-
-		trace_qcom_glink_cmd_rx_done_tx(glink->label, channel->name,
-						channel->lcid, channel->rcid, cmd.liid, reuse);
-
-		qcom_glink_tx(glink, &cmd, sizeof(cmd), NULL, 0, true);
+		spin_unlock_irqrestore(&channel->intent_lock, flags);
+		ret = qcom_glink_send_rx_done(glink, channel, intent, true);
+		if (ret)
+			dev_err_ratelimited(glink->dev,
+				"RX_DONE failed on %s: %d\n", channel->name, ret);
 		if (!reuse) {
 			kfree(intent->data);
 			kfree(intent);
 		}
 		spin_lock_irqsave(&channel->intent_lock, flags);
 	}
+	channel->intent_work_active = false;
 	spin_unlock_irqrestore(&channel->intent_lock, flags);
 }
 
@@ -604,26 +637,38 @@ static void qcom_glink_rx_done(struct qcom_glink *glink,
 			       struct glink_channel *channel,
 			       struct glink_core_rx_intent *intent)
 {
-	/* We don't send RX_DONE to intentless systems */
+	int ret = -EAGAIN;
+	bool reuse = intent->reuse;
+
 	if (glink->intentless) {
 		kfree(intent->data);
 		kfree(intent);
 		return;
 	}
 
-	/* Take it off the tree of receive intents */
-	if (!intent->reuse) {
-		spin_lock(&channel->intent_lock);
+	spin_lock(&channel->intent_lock);
+	if (!reuse)
 		idr_remove(&channel->liids, intent->id);
+
+	/* Only restore the fast path on the legacy Lahaina ADSP edge. */
+	if (glink->intent_wq && !channel->intent_work_active &&
+	    list_empty(&channel->done_intents))
+		ret = qcom_glink_send_rx_done(glink, channel, intent, false);
+	if (!ret) {
 		spin_unlock(&channel->intent_lock);
+		if (!reuse) {
+			kfree(intent->data);
+			kfree(intent);
+		}
+		return;
 	}
 
-	/* Schedule the sending of a rx_done indication */
-	spin_lock(&channel->intent_lock);
 	list_add_tail(&intent->node, &channel->done_intents);
 	spin_unlock(&channel->intent_lock);
-
-	schedule_work(&channel->intent_work);
+	if (glink->intent_wq)
+		queue_work(glink->intent_wq, &channel->intent_work);
+	else
+		schedule_work(&channel->intent_work);
 }
 
 /**
@@ -1540,13 +1585,13 @@ static int qcom_glink_request_intent(struct qcom_glink *glink,
 				 READ_ONCE(channel->intent_req_result) == 0 ||
 				 (READ_ONCE(channel->intent_req_result) > 0 &&
 				  READ_ONCE(channel->intent_received)) ||
-				 glink->abort_tx,
+				 READ_ONCE(glink->abort_tx),
 				 10 * HZ);
 	if (!ret) {
 		dev_err(glink->dev, "intent request timed out\n");
 		ret = -ETIMEDOUT;
-	} else if (glink->abort_tx) {
-		ret = -ECANCELED;
+	} else if (READ_ONCE(glink->abort_tx)) {
+		ret = -ECONNRESET;
 	} else {
 		ret = READ_ONCE(channel->intent_req_result) ? 0 : -EAGAIN;
 	}
@@ -1594,6 +1639,8 @@ static int __qcom_glink_send(struct glink_channel *channel,
 			if (intent)
 				break;
 
+			if (READ_ONCE(glink->abort_tx))
+				return -ECONNRESET;
 			if (!wait)
 				return -EBUSY;
 
@@ -1972,6 +2019,31 @@ static int qcom_glink_create_chrdev(struct qcom_glink *glink)
 	return rpmsg_ctrldev_register_device(rpdev);
 }
 
+static void qcom_glink_abort_pending_tx(struct qcom_glink *glink)
+{
+	struct glink_channel *channel;
+	unsigned long flags;
+	int cid;
+
+	/* Early subsystem notifications run in atomic context. */
+	WRITE_ONCE(glink->abort_tx, true);
+	wake_up_all(&glink->tx_avail_notify);
+	spin_lock_irqsave(&glink->idr_lock, flags);
+	idr_for_each_entry(&glink->lcids, channel, cid)
+		qcom_glink_intent_req_abort(channel);
+	spin_unlock_irqrestore(&glink->idr_lock, flags);
+}
+
+static void qcom_glink_early_reset(void *data)
+{
+	qcom_glink_abort_pending_tx(data);
+}
+
+static void qcom_glink_destroy_intent_wq(void *data)
+{
+	destroy_workqueue(data);
+}
+
 struct qcom_glink *qcom_glink_native_probe(struct device *dev,
 					   unsigned long features,
 					   struct qcom_glink_pipe *rx,
@@ -2006,6 +2078,28 @@ struct qcom_glink *qcom_glink_native_probe(struct device *dev,
 	if (ret < 0)
 		glink->label = dev->of_node->name;
 
+	/*
+	 * The vendor 5.4 ADSP edge used a dedicated intent worker and an
+	 * early SSR notifier. Keep the modern transport on other edges.
+	 */
+	if (!intentless && !strcmp(glink->label, "adsp")) {
+		glink->intent_wq = alloc_ordered_workqueue("glink_adsp_intent",
+							 WQ_MEM_RECLAIM);
+		if (!glink->intent_wq)
+			return ERR_PTR(-ENOMEM);
+		ret = devm_add_action_or_reset(dev, qcom_glink_destroy_intent_wq,
+					      glink->intent_wq);
+		if (ret)
+			return ERR_PTR(ret);
+		ret = subsys_register_early_notifier("adsp", XPORT_LAYER_NOTIF,
+						    qcom_glink_early_reset, glink);
+		if (!ret)
+			glink->early_notif_registered = true;
+		else
+			dev_warn(dev, "ADSP early reset notifier unavailable: %d\n", ret);
+		dev_info(dev, "ADSP 5.4-compatible intent completion enabled\n");
+	}
+
 	glink->dev->groups = qcom_glink_groups;
 
 	ret = device_add_groups(dev, qcom_glink_groups);
@@ -2013,8 +2107,13 @@ struct qcom_glink *qcom_glink_native_probe(struct device *dev,
 		dev_err(dev, "failed to add groups\n");
 
 	ret = qcom_glink_send_version(glink);
-	if (ret)
+	if (ret) {
+		if (glink->early_notif_registered) {
+			subsys_unregister_early_notifier("adsp", XPORT_LAYER_NOTIF);
+			glink->early_notif_registered = false;
+		}
 		return ERR_PTR(ret);
+	}
 
 	ret = qcom_glink_create_chrdev(glink);
 	if (ret)
@@ -2034,23 +2133,16 @@ static int qcom_glink_remove_device(struct device *dev, void *data)
 void qcom_glink_native_remove(struct qcom_glink *glink)
 {
 	struct glink_channel *channel;
-	unsigned long flags;
 	int cid;
 	int ret;
 
+	/* Wake transport waiters before waiting for work to exit. */
+	qcom_glink_abort_pending_tx(glink);
+	if (glink->early_notif_registered) {
+		subsys_unregister_early_notifier("adsp", XPORT_LAYER_NOTIF);
+		glink->early_notif_registered = false;
+	}
 	qcom_glink_cancel_rx_work(glink);
-
-	/* Fail all attempts at sending messages */
-	spin_lock_irqsave(&glink->tx_lock, flags);
-	glink->abort_tx = true;
-	wake_up_all(&glink->tx_avail_notify);
-	spin_unlock_irqrestore(&glink->tx_lock, flags);
-
-	/* Abort any senders waiting for intent requests */
-	spin_lock_irqsave(&glink->idr_lock, flags);
-	idr_for_each_entry(&glink->lcids, channel, cid)
-		qcom_glink_intent_req_abort(channel);
-	spin_unlock_irqrestore(&glink->idr_lock, flags);
 
 	ret = device_for_each_child(glink->dev, NULL, qcom_glink_remove_device);
 	if (ret)

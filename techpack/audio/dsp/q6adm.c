@@ -390,14 +390,16 @@ static int adm_get_copp_id(int port_idx, int copp_idx)
 static int adm_get_idx_if_single_copp_exists(int port_idx,
 			int topology,
 			int rate, int bit_width,
-			uint32_t copp_token, int channel_mode)
+			uint32_t copp_token, int channel_mode, int acdb_id)
 {
 	int idx;
 
 	pr_debug("%s: copp_token %d\n", __func__, copp_token);
 
 	for (idx = 0; idx < MAX_COPPS_PER_PORT; idx++)
-		if ((topology ==
+		if (atomic_read(&this_adm.copp.cnt[port_idx][idx]) > 0 &&
+		    acdb_id == atomic_read(&this_adm.copp.acdb_id[port_idx][idx]) &&
+		    (topology ==
 			atomic_read(&this_adm.copp.topology[port_idx][idx])) &&
 			(rate ==
 			 atomic_read(&this_adm.copp.rate[port_idx][idx])) &&
@@ -413,7 +415,7 @@ static int adm_get_idx_if_single_copp_exists(int port_idx,
 
 static int adm_get_idx_if_copp_exists(int port_idx, int topology, int mode,
 				 int rate, int bit_width, int app_type,
-				 int session_type, uint32_t copp_token, int channel_mode)
+				 int session_type, uint32_t copp_token, int channel_mode, int acdb_id)
 {
 	int idx;
 
@@ -425,10 +427,12 @@ static int adm_get_idx_if_copp_exists(int port_idx, int topology, int mode,
 				topology,
 				rate, bit_width,
 				copp_token,
-				channel_mode);
+				channel_mode, acdb_id);
 
 	for (idx = 0; idx < MAX_COPPS_PER_PORT; idx++)
-		if ((topology ==
+		if (atomic_read(&this_adm.copp.cnt[port_idx][idx]) > 0 &&
+		    acdb_id == atomic_read(&this_adm.copp.acdb_id[port_idx][idx]) &&
+		    (topology ==
 			atomic_read(&this_adm.copp.topology[port_idx][idx])) &&
 		    (mode == atomic_read(&this_adm.copp.mode[port_idx][idx])) &&
 		    (rate == atomic_read(&this_adm.copp.rate[port_idx][idx])) &&
@@ -2459,9 +2463,8 @@ static int send_adm_cal_block(int port_id, int copp_idx,
 	topology = atomic_read(&this_adm.copp.topology[port_idx][copp_idx]);
 	if (perf_mode == LEGACY_PCM_MODE &&
 	    topology == DS2_ADM_COPP_TOPOLOGY_ID) {
-		pr_err("%s: perf_mode %d, topology 0x%x\n", __func__, perf_mode,
-		       topology);
-		goto done;
+		/* DS2 uses adm_store_cal_data instead of this transfer path. */
+		return -EOPNOTSUPP;
 	}
 
 	mem_hdr.data_payload_addr_lsw =
@@ -2471,182 +2474,74 @@ static int send_adm_cal_block(int port_id, int copp_idx,
 	mem_hdr.mem_map_handle = cal_block->map_data.q6map_handle;
 	payload_size = cal_block->cal_data.size;
 
-	adm_set_pp_params(port_id, copp_idx, &mem_hdr, NULL, payload_size);
+	result = adm_set_pp_params(port_id, copp_idx, &mem_hdr, NULL, payload_size);
 
 done:
 	return result;
 }
 
-static struct cal_block_data *adm_find_cal_by_path(int cal_index, int path)
+static bool adm_cal_matches(int cal_index, struct cal_block_data *block,
+			    int path, int app_type, int acdb_id, int sample_rate)
 {
-	struct list_head *ptr, *next;
-	struct cal_block_data *cal_block = NULL;
-	struct audio_cal_info_audproc *audproc_cal_info = NULL;
-	struct audio_cal_info_audvol *audvol_cal_info = NULL;
+	struct audio_cal_info_audproc *proc;
+	struct audio_cal_info_audvol *vol;
 
-	pr_debug("%s:\n", __func__);
+	if (!block->cal_info || cal_utils_is_cal_stale(block))
+		return false;
 
-	list_for_each_safe(ptr, next,
-		&this_adm.cal_data[cal_index]->cal_blocks) {
-
-		cal_block = list_entry(ptr,
-			struct cal_block_data, list);
-
-		if (cal_utils_is_cal_stale(cal_block))
-			continue;
-
-		if (cal_index == ADM_AUDPROC_CAL ||
-		    cal_index == ADM_LSM_AUDPROC_CAL ||
-		    cal_index == ADM_LSM_AUDPROC_PERSISTENT_CAL ||
-		    cal_index == ADM_AUDPROC_PERSISTENT_CAL) {
-			audproc_cal_info = cal_block->cal_info;
-			if ((audproc_cal_info->path == path) &&
-			    (cal_block->cal_data.size > 0))
-				return cal_block;
-		} else if (cal_index == ADM_AUDVOL_CAL) {
-			audvol_cal_info = cal_block->cal_info;
-			if ((audvol_cal_info->path == path) &&
-			    (cal_block->cal_data.size > 0))
-				return cal_block;
-		}
+	switch (cal_index) {
+	case ADM_AUDPROC_CAL:
+	case ADM_LSM_AUDPROC_CAL:
+	case ADM_AUDPROC_PERSISTENT_CAL:
+	case ADM_LSM_AUDPROC_PERSISTENT_CAL:
+		proc = block->cal_info;
+		return proc->path == path && proc->app_type == app_type &&
+		       proc->acdb_id == acdb_id && proc->sample_rate == sample_rate;
+	case ADM_AUDVOL_CAL:
+		/* The legacy volume ABI has no sample-rate field. */
+		vol = block->cal_info;
+		return vol->path == path && vol->app_type == app_type &&
+		       vol->acdb_id == acdb_id;
+	default:
+		return false;
 	}
-	pr_debug("%s: Can't find ADM cal for cal_index %d, path %d\n",
-		__func__, cal_index, path);
-	return NULL;
 }
-
-static struct cal_block_data *adm_find_cal_by_app_type(int cal_index, int path,
-								int app_type)
-{
-	struct list_head *ptr, *next;
-	struct cal_block_data *cal_block = NULL;
-	struct audio_cal_info_audproc *audproc_cal_info = NULL;
-	struct audio_cal_info_audvol *audvol_cal_info = NULL;
-
-	pr_debug("%s\n", __func__);
-
-	list_for_each_safe(ptr, next,
-		&this_adm.cal_data[cal_index]->cal_blocks) {
-
-		cal_block = list_entry(ptr,
-			struct cal_block_data, list);
-
-		if (cal_utils_is_cal_stale(cal_block))
-			continue;
-
-		if (cal_index == ADM_AUDPROC_CAL ||
-		    cal_index == ADM_LSM_AUDPROC_CAL ||
-		    cal_index == ADM_LSM_AUDPROC_PERSISTENT_CAL ||
-		    cal_index == ADM_AUDPROC_PERSISTENT_CAL) {
-			audproc_cal_info = cal_block->cal_info;
-			if ((audproc_cal_info->path == path) &&
-			    (audproc_cal_info->app_type == app_type) &&
-			    (cal_block->cal_data.size > 0))
-				return cal_block;
-		} else if (cal_index == ADM_AUDVOL_CAL) {
-			audvol_cal_info = cal_block->cal_info;
-			if ((audvol_cal_info->path == path) &&
-			    (audvol_cal_info->app_type == app_type) &&
-			    (cal_block->cal_data.size > 0))
-				return cal_block;
-		}
-	}
-	pr_debug("%s: Can't find ADM cali for cal_index %d, path %d, app %d, defaulting to search by path\n",
-		__func__, cal_index, path, app_type);
-	return adm_find_cal_by_path(cal_index, path);
-}
-
 
 static struct cal_block_data *adm_find_cal(int cal_index, int path,
 					   int app_type, int acdb_id,
 					   int sample_rate)
 {
-	struct list_head *ptr, *next;
-	struct cal_block_data *cal_block = NULL;
-	struct audio_cal_info_audproc *audproc_cal_info = NULL;
-	struct audio_cal_info_audvol *audvol_cal_info = NULL;
+	struct cal_block_data *block;
 
-	pr_debug("%s:\n", __func__);
-
-	list_for_each_safe(ptr, next,
-		&this_adm.cal_data[cal_index]->cal_blocks) {
-
-		cal_block = list_entry(ptr,
-			struct cal_block_data, list);
-		if (cal_utils_is_cal_stale(cal_block))
-			continue;
-
-		if (cal_index == ADM_AUDPROC_CAL ||
-		    cal_index == ADM_LSM_AUDPROC_CAL ||
-		    cal_index == ADM_LSM_AUDPROC_PERSISTENT_CAL||
-		    cal_index == ADM_AUDPROC_PERSISTENT_CAL) {
-			audproc_cal_info = cal_block->cal_info;
-			if ((audproc_cal_info->path == path) &&
-			    (audproc_cal_info->app_type == app_type) &&
-			    (audproc_cal_info->acdb_id == acdb_id) &&
-			    (audproc_cal_info->sample_rate == sample_rate) &&
-			    (cal_block->cal_data.size > 0))
-				return cal_block;
-		} else if (cal_index == ADM_AUDVOL_CAL) {
-			audvol_cal_info = cal_block->cal_info;
-			if ((audvol_cal_info->path == path) &&
-			    (audvol_cal_info->app_type == app_type) &&
-			    (audvol_cal_info->acdb_id == acdb_id) &&
-			    (cal_block->cal_data.size > 0))
-				return cal_block;
-		}
+	list_for_each_entry(block, &this_adm.cal_data[cal_index]->cal_blocks, list) {
+		if (adm_cal_matches(cal_index, block, path, app_type,
+				    acdb_id, sample_rate) && block->cal_data.size > 0)
+			return block;
 	}
-	pr_debug("%s: Can't find ADM cal for cal_index %d, path %d, app %d, acdb_id %d sample_rate %d defaulting to search by app type\n",
-		__func__, cal_index, path, app_type, acdb_id, sample_rate);
-	return adm_find_cal_by_app_type(cal_index, path, app_type);
+	return NULL;
 }
 
-static struct cal_block_data *adm_find_cal_by_buf_number(int usecase, int cal_index, int path,
-					   int app_type, int acdb_id,
-					   int sample_rate)
+static struct cal_block_data *adm_find_cal_by_buf_number(int usecase,
+		int cal_index, int path, int app_type, int acdb_id, int sample_rate)
 {
-	struct list_head *ptr, *next;
-	struct cal_block_data *cal_block = NULL;
-	struct audio_cal_info_audproc *audproc_cal_info = NULL;
-	struct audio_cal_info_audvol *audvol_cal_info = NULL;
-	int buffer_idx_w_path;
+	struct cal_block_data *block, *match = NULL, *empty = NULL;
+	int buffer_idx = path + MAX_PATH_TYPE * usecase;
 
-	pr_debug("%s:\n", __func__);
-
-	buffer_idx_w_path = path + MAX_PATH_TYPE * usecase;
-
-	list_for_each_safe(ptr, next,
-		&this_adm.cal_data[cal_index]->cal_blocks) {
-
-		cal_block = list_entry(ptr,
-			struct cal_block_data, list);
-		if (cal_utils_is_cal_stale(cal_block))
+	list_for_each_entry(block, &this_adm.cal_data[cal_index]->cal_blocks, list) {
+		if (!adm_cal_matches(cal_index, block, path, app_type,
+				     acdb_id, sample_rate))
 			continue;
-
-		if (cal_index == ADM_AUDPROC_CAL ||
-		    cal_index == ADM_LSM_AUDPROC_CAL ||
-		    cal_index == ADM_LSM_AUDPROC_PERSISTENT_CAL) {
-			audproc_cal_info = cal_block->cal_info;
-			if ((cal_block->buffer_number == buffer_idx_w_path) &&
-			    (audproc_cal_info->path == path) &&
-			    (audproc_cal_info->app_type == app_type) &&
-			    (audproc_cal_info->acdb_id == acdb_id) &&
-			    (audproc_cal_info->sample_rate == sample_rate) &&
-			    (cal_block->cal_data.size > 0))
-				return cal_block;
-		} else if (cal_index == ADM_AUDVOL_CAL) {
-			audvol_cal_info = cal_block->cal_info;
-			if ((cal_block->buffer_number == buffer_idx_w_path) &&
-			    (audvol_cal_info->path == path) &&
-			    (audvol_cal_info->app_type == app_type) &&
-			    (audvol_cal_info->acdb_id == acdb_id) &&
-			    (cal_block->cal_data.size > 0))
-				return cal_block;
+		if (block->buffer_number == buffer_idx)
+			return block;
+		if (block->cal_data.size > 0) {
+			if (!match)
+				match = block;
+		} else if (!empty) {
+			empty = block;
 		}
 	}
-	pr_debug("%s: Can't find ADM cal for buffer_number %d, cal_index %d, path %d, app %d, acdb_id %d sample_rate %d defaulting to search by app type\n",
-		__func__, buffer_idx_w_path, cal_index, path, app_type, acdb_id, sample_rate);
-	return adm_find_cal(cal_index, path, app_type, acdb_id, sample_rate);
+	/* Different buffer numbers are allowed only for the same calibration key. */
+	return match ? match : empty;
 }
 
 static int adm_remap_and_send_cal_block(int cal_index, int port_id,
@@ -2670,12 +2565,12 @@ done:
 	return ret;
 }
 
-static void send_adm_cal_type(int fedai_id, int cal_index, int path, int port_id,
+static int send_adm_cal_type(int fedai_id, int cal_index, int path, int port_id,
 			      int copp_idx, int perf_mode, int app_type,
 			      int acdb_id, int sample_rate)
 {
 	struct cal_block_data		*cal_block = NULL;
-	int ret;
+	int ret = 0;
 	int dest_perms[2] = {PERM_READ | PERM_WRITE, PERM_READ | PERM_WRITE};
 	int source_vm[1] = {VMID_HLOS};
 	int dest_vm[2] = {VMID_LPASS, VMID_ADSP_HEAP};
@@ -2691,7 +2586,22 @@ static void send_adm_cal_type(int fedai_id, int cal_index, int path, int port_id
 	mutex_lock(&this_adm.cal_data[cal_index]->lock);
 	cal_block = adm_find_cal_by_buf_number(fedai_id, cal_index, path, app_type, acdb_id,
 				sample_rate);
-	if (cal_block == NULL)
+	if (!cal_block || !cal_block->cal_data.size) {
+		/*
+		 * The ACDB loader may supply no optional payload for this key.
+		 * Keep the route's DSP defaults. Never borrow another device's
+		 * calibration or mark a nonexistent transfer as applied.
+		 */
+		pr_info_ratelimited("%s: %s cal=%d port=0x%x acdb=%d app=0x%x rate=%d\n",
+				   __func__, cal_block ? "empty payload" : "no matching payload",
+				   cal_index, port_id, acdb_id, app_type, sample_rate);
+		goto unlock;
+	}
+
+	/* Keep the calibration fresh for DS2's separate store operation. */
+	if (perf_mode == LEGACY_PCM_MODE &&
+	    adm_get_topology_for_port_copp_idx(port_id, copp_idx) ==
+			DS2_ADM_COPP_TOPOLOGY_ID)
 		goto unlock;
 
 	if (cal_block->cma_mem) {
@@ -2720,11 +2630,19 @@ static void send_adm_cal_type(int fedai_id, int cal_index, int path, int port_id
 	ret = adm_remap_and_send_cal_block(cal_index, port_id, copp_idx,
 		cal_block, perf_mode, app_type, acdb_id, sample_rate);
 
-	cal_utils_mark_cal_used(cal_block);
+	if (!ret) {
+		cal_utils_mark_cal_used(cal_block);
+		pr_info_ratelimited("%s: applied cal=%d port=0x%x copp=%d acdb=%d app=0x%x rate=%d size=%zd\n",
+				   __func__, cal_index, port_id, copp_idx, acdb_id,
+				   app_type, sample_rate, cal_block->cal_data.size);
+	} else
+		pr_err_ratelimited("%s: cal=%d port=0x%x copp=%d acdb=%d app=0x%x rate=%d failed %d\n",
+				   __func__, cal_index, port_id, copp_idx,
+				   acdb_id, app_type, sample_rate, ret);
 unlock:
 	mutex_unlock(&this_adm.cal_data[cal_index]->lock);
 done:
-	return;
+	return ret;
 }
 
 static int get_cal_path(int path)
@@ -2735,31 +2653,30 @@ static int get_cal_path(int path)
 		return TX_DEVICE;
 }
 
-static void send_adm_cal(int fedai_id, int port_id, int copp_idx, int path, int perf_mode,
-			 int app_type, int acdb_id, int sample_rate,
-			 int passthr_mode)
+static int send_adm_cal(int fedai_id, int port_id, int copp_idx, int path,
+			int perf_mode, int app_type, int acdb_id,
+			int sample_rate, int passthr_mode)
 {
+	int ret, first_error = 0;
+
 	pr_debug("%s: port id 0x%x copp_idx %d\n", __func__, port_id, copp_idx);
 
-	if (passthr_mode != LISTEN) {
-		send_adm_cal_type(fedai_id, ADM_AUDPROC_CAL, path, port_id, copp_idx,
-				perf_mode, app_type, acdb_id, sample_rate);
-		/* send persistent cal only in case of record */
-		if (path == TX_DEVICE)
-			send_adm_cal_type(fedai_id, ADM_AUDPROC_PERSISTENT_CAL, path,
-				  port_id, copp_idx, perf_mode, app_type,
-				  acdb_id, sample_rate);
-	} else {
-		send_adm_cal_type(fedai_id, ADM_LSM_AUDPROC_CAL, path, port_id, copp_idx,
-				  perf_mode, app_type, acdb_id, sample_rate);
-
-		send_adm_cal_type(fedai_id, ADM_LSM_AUDPROC_PERSISTENT_CAL, path,
-				  port_id, copp_idx, perf_mode, app_type,
-				  acdb_id, sample_rate);
+	ret = send_adm_cal_type(fedai_id,
+			passthr_mode == LISTEN ? ADM_LSM_AUDPROC_CAL : ADM_AUDPROC_CAL,
+			path, port_id, copp_idx, perf_mode, app_type, acdb_id, sample_rate);
+	if (ret)
+		first_error = ret;
+	if (path == TX_DEVICE || passthr_mode == LISTEN) {
+		ret = send_adm_cal_type(fedai_id,
+			passthr_mode == LISTEN ? ADM_LSM_AUDPROC_PERSISTENT_CAL :
+			ADM_AUDPROC_PERSISTENT_CAL, path, port_id, copp_idx,
+			perf_mode, app_type, acdb_id, sample_rate);
+		if (ret && !first_error)
+			first_error = ret;
 	}
-
-	send_adm_cal_type(fedai_id, ADM_AUDVOL_CAL, path, port_id, copp_idx, perf_mode,
-			  app_type, acdb_id, sample_rate);
+	ret = send_adm_cal_type(fedai_id, ADM_AUDVOL_CAL, path, port_id,
+			       copp_idx, perf_mode, app_type, acdb_id, sample_rate);
+	return first_error ? first_error : ret;
 }
 
 /**
@@ -3742,7 +3659,7 @@ int adm_open_v2(int port_id, int path, int rate, int channel_mode, int topology,
 						      rate, bit_width,
 						      app_type, session_type,
 						      copp_token,
-						      channel_mode);
+						      channel_mode, acdb_id);
 
 	if (copp_idx < 0) {
 		copp_idx = adm_get_next_available_copp(port_idx);
@@ -4318,13 +4235,14 @@ int adm_matrix_map(int fedai_id, int path, struct route_payload payload_map, int
 						__func__, port_idx, copp_idx);
 				continue;
 			}
-			send_adm_cal(fedai_id, payload_map.port_id[i], copp_idx,
-				     get_cal_path(path), perf_mode,
-				     payload_map.app_type[i],
-				     payload_map.acdb_dev_id[i],
-				     payload_map.sample_rate[i],
-				     passthr_mode);
-			/* ADM COPP calibration is already sent */
+			if (send_adm_cal(fedai_id, payload_map.port_id[i], copp_idx,
+					 get_cal_path(path), perf_mode,
+					 payload_map.app_type[i],
+					 payload_map.acdb_dev_id[i],
+					 payload_map.sample_rate[i],
+					 passthr_mode))
+				continue;
+			/* No submitted calibration transfer failed. */
 			clear_bit(ADM_STATUS_CALIBRATION_REQUIRED,
 				(void *)&this_adm.copp.
 				adm_status[port_idx][copp_idx]);
@@ -5708,6 +5626,7 @@ int adm_store_cal_data(int port_id, int copp_idx, int path, int perf_mode,
 	if (this_adm.cal_data[cal_index] == NULL) {
 		pr_debug("%s: cal_index %d not allocated!\n",
 			__func__, cal_index);
+		rc = -ENOENT;
 		goto end;
 	}
 
@@ -5738,8 +5657,9 @@ int adm_store_cal_data(int port_id, int copp_idx, int path, int perf_mode,
 	mutex_lock(&this_adm.cal_data[cal_index]->lock);
 	cal_block = adm_find_cal(cal_index, get_cal_path(path), app_type,
 				acdb_id, sample_rate);
-	if (cal_block == NULL) {
-		pr_err("%s: can't find cal block!\n", __func__);
+	if (!cal_block) {
+		pr_err("%s: no matching calibration block!\n", __func__);
+		rc = -ENOENT;
 		goto unlock;
 	}
 

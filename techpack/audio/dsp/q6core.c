@@ -12,6 +12,7 @@
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/spinlock.h>
+#include <linux/completion.h>
 #include <linux/mutex.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -23,6 +24,7 @@
 #include <dsp/apr_audio-v2.h>
 #include <soc/snd_event.h>
 #include <ipc/apr.h>
+#include <ipc/apr_tal.h>
 #include "adsp_err.h"
 
 #include "q6_init.h"
@@ -66,11 +68,9 @@ struct q6core_str {
 	wait_queue_head_t cmd_req_wait;
 	wait_queue_head_t avcs_fwk_ver_req_wait;
 	wait_queue_head_t lpass_npa_rsc_wait;
-	wait_queue_head_t avcs_module_load_unload_wait;
 	u32 lpass_npa_rsc_rsp_rcvd;
 	u32 bus_bw_resp_received;
 	u32 mdf_map_resp_received;
-	u32 avcs_module_resp_received;
 	enum cmd_flags {
 		FLAG_NONE,
 		FLAG_CMDRSP_LICENSE_RESULT
@@ -94,8 +94,91 @@ struct q6core_str {
 
 static struct q6core_str q6core_lcl;
 
-/* Global payload used for AVCS_CMD_RSP_MODULES command */
-static struct avcs_load_unload_modules_payload *rsp_payload;
+/*
+ * Only one AVCS module request may be active (cmd_lock). APR callbacks
+ * run asynchronously, including after a timeout or subsystem reset.
+ * The response lock protects the pending request and its lifetime.
+ */
+struct q6core_module_request {
+	struct completion completion;
+	struct avcs_load_unload_modules_payload *response;
+	size_t response_size;
+	u32 num_modules;
+	u32 token;
+	u32 opcode;
+	int status;
+	bool done;
+};
+
+static DEFINE_SPINLOCK(q6core_module_lock);
+static struct q6core_module_request *q6core_module_pending;
+static u32 q6core_module_token;
+
+/* A successful basic LOAD acknowledgement is not the module response. */
+static void q6core_module_response(struct apr_client_data *data,
+				 u32 command, u32 dsp_status)
+{
+	struct q6core_module_request *req;
+	unsigned long flags;
+	u32 count;
+
+	spin_lock_irqsave(&q6core_module_lock, flags);
+	req = q6core_module_pending;
+	if (!req || req->done || req->token != data->token ||
+	    req->opcode != command) {
+		spin_unlock_irqrestore(&q6core_module_lock, flags);
+		pr_warn_ratelimited("%s: stale module response token=%#x cmd=%#x\n",
+				    __func__, data->token, command);
+		return;
+	}
+
+	if (data->opcode == APR_BASIC_RSP_RESULT) {
+		if (!dsp_status && command == AVCS_CMD_LOAD_MODULES)
+			goto unlock;
+		req->status = dsp_status ? -EIO : 0;
+		if (dsp_status)
+			pr_err_ratelimited("%s: DSP module command %#x status=%#x\n",
+					   __func__, command, dsp_status);
+	} else {
+		/* In-band load response is a count followed by fixed records. */
+		if (!data->payload || data->payload_size != req->response_size) {
+			req->status = -EPROTO;
+			pr_err_ratelimited("%s: invalid module reply size=%u expected=%zu\n",
+					   __func__, data->payload_size,
+					   req->response_size);
+		} else {
+			memcpy(&count, data->payload, sizeof(count));
+			if (count != req->num_modules) {
+				req->status = -EPROTO;
+				pr_err_ratelimited("%s: invalid module count=%u expected=%u\n",
+						   __func__, count, req->num_modules);
+			} else {
+				memcpy(req->response, data->payload, req->response_size);
+				req->status = 0;
+			}
+		}
+	}
+	req->done = true;
+	complete(&req->completion);
+unlock:
+	spin_unlock_irqrestore(&q6core_module_lock, flags);
+}
+
+static void q6core_module_reset(void)
+{
+	struct q6core_module_request *req;
+	unsigned long flags;
+
+	spin_lock_irqsave(&q6core_module_lock, flags);
+	req = q6core_module_pending;
+	if (req && !req->done) {
+		req->status = -ENETRESET;
+		req->done = true;
+		complete(&req->completion);
+	}
+	spin_unlock_irqrestore(&q6core_module_lock, flags);
+}
+
 
 struct generic_get_data_ {
 	int valid;
@@ -207,24 +290,22 @@ EXPORT_SYMBOL(q6core_send_uevent);
 static int parse_fwk_version_info(uint32_t *payload, uint16_t payload_size)
 {
 	size_t ver_size;
-	int num_services;
-
-	pr_debug("%s: Payload info num services %d\n",
-		 __func__, payload[4]);
+	u32 num_services;
 
 	/*
 	 * payload1[4] is the number of services running on DSP
 	 * Based on this info, we copy the payload into core
 	 * avcs version info structure.
 	 */
-	if (payload_size < 5 * sizeof(uint32_t)) {
+	if (!payload || payload_size < 5 * sizeof(uint32_t)) {
 		pr_err("%s: payload has invalid size %d\n",
 			__func__, payload_size);
 		return -EINVAL;
 	}
 	num_services = payload[4];
+	pr_debug("%s: Payload info num services %u\n", __func__, num_services);
 	if (num_services > VSS_MAX_AVCS_NUM_SERVICES) {
-		pr_err("%s: num_services: %d greater than max services: %d\n",
+		pr_err("%s: num_services: %u greater than max services: %d\n",
 		       __func__, num_services, VSS_MAX_AVCS_NUM_SERVICES);
 		return -EINVAL;
 	}
@@ -278,7 +359,7 @@ static int32_t aprv2_core_fn_q(struct apr_client_data *data, void *priv)
 
 		payload1 = data->payload;
 
-		if (data->payload_size < 2 * sizeof(uint32_t)) {
+		if (!payload1 || data->payload_size < 2 * sizeof(uint32_t)) {
 			pr_err("%s: payload has invalid size %d\n",
 				__func__, data->payload_size);
 			return -EINVAL;
@@ -354,26 +435,8 @@ static int32_t aprv2_core_fn_q(struct apr_client_data *data, void *priv)
 			wake_up(&q6core_lcl.lpass_npa_rsc_wait);
 			break;
 		case AVCS_CMD_LOAD_MODULES:
-			pr_err("%s: Cmd = %s failed status[%s]\n",
-				__func__, "AVCS_CMD_LOAD__MODULES",
-				adsp_err_get_err_str(payload1[1]));
-			q6core_lcl.avcs_module_resp_received = 1;
-			q6core_lcl.adsp_status = -payload1[1];
-			wake_up(&q6core_lcl.avcs_module_load_unload_wait);
-			break;
 		case AVCS_CMD_UNLOAD_MODULES:
-			if (payload1[1] == ADSP_EOK) {
-				pr_debug("%s: Cmd = %s success status[%s]\n",
-					__func__, "AVCS_CMD_UNLOAD_MODULES",
-					"ADSP_EOK");
-			} else {
-				pr_err("%s: Cmd = %s failed status[%s]\n",
-					__func__, "AVCS_CMD_UNLOAD_MODULES",
-				adsp_err_get_err_str(payload1[1]));
-				q6core_lcl.adsp_status = -payload1[1];
-			}
-			q6core_lcl.avcs_module_resp_received = 1;
-			wake_up(&q6core_lcl.avcs_module_load_unload_wait);
+			q6core_module_response(data, payload1[0], payload1[1]);
 			break;
 
 		default:
@@ -386,6 +449,8 @@ static int32_t aprv2_core_fn_q(struct apr_client_data *data, void *priv)
 	}
 
 	case RESET_EVENTS:{
+		q6core_module_reset();
+		WRITE_ONCE(q6core_lcl.avs_state, 0);
 		pr_debug("%s: Reset event received in Core service\n",
 			__func__);
 		/*
@@ -475,11 +540,7 @@ static int32_t aprv2_core_fn_q(struct apr_client_data *data, void *priv)
 		wake_up(&q6core_lcl.avcs_fwk_ver_req_wait);
 		break;
 	case AVCS_CMD_RSP_LOAD_MODULES:
-		pr_debug("%s: Received AVCS_CMD_RSP_LOAD_MODULES\n",
-			 __func__);
-		memcpy(rsp_payload, data->payload, data->payload_size);
-		q6core_lcl.avcs_module_resp_received = 1;
-		wake_up(&q6core_lcl.avcs_module_load_unload_wait);
+		q6core_module_response(data, AVCS_CMD_LOAD_MODULES, 0);
 		break;
 	default:
 		pr_err("%s: Message id from adsp core svc: 0x%x\n",
@@ -975,18 +1036,23 @@ EXPORT_SYMBOL(core_set_dolby_manufacturer_id);
 int32_t q6core_avcs_load_unload_modules(struct avcs_load_unload_modules_payload
 				 *payload, uint32_t preload_type)
 {
-	int ret = 0;
-	size_t packet_size = 0,  payload_size = 0;
-	struct avcs_cmd_dynamic_modules *mod = NULL;
-	int num_modules;
-	unsigned long timeout;
+	struct q6core_module_request req = { };
+	struct avcs_cmd_dynamic_modules *mod;
+	unsigned long flags, timeout;
+	size_t payload_size, packet_size;
+	int ret;
+	u32 num_modules;
 
-	if (payload == NULL) {
-		pr_err("%s: payload is null\n", __func__);
+	if (!payload || (preload_type != AVCS_LOAD_MODULES &&
+			 preload_type != AVCS_UNLOAD_MODULES))
 		return -EINVAL;
-	}
+	num_modules = payload->num_modules;
+	if (!num_modules ||
+	    num_modules > (APR_MAX_BUF - sizeof(*mod)) /
+			   sizeof(struct avcs_load_unload_modules_sec_payload))
+		return -EINVAL;
 
-	if ((q6core_lcl.avs_state != ADSP_MODULES_READY_AVS_STATE)
+	if ((READ_ONCE(q6core_lcl.avs_state) != ADSP_MODULES_READY_AVS_STATE)
 		&& (preload_type == AVCS_LOAD_MODULES)) {
 		timeout = jiffies +
 			msecs_to_jiffies(ADSP_STATE_READY_TIMEOUT_MS);
@@ -996,7 +1062,7 @@ int32_t q6core_avcs_load_unload_modules(struct avcs_load_unload_modules_payload
 			if (q6core_lcl.param == ADSP_MODULES_READY_AVS_STATE) {
 				pr_debug("%s: ADSP state up with all modules loaded\n",
 					 __func__);
-				q6core_lcl.avs_state = ADSP_MODULES_READY_AVS_STATE;
+				WRITE_ONCE(q6core_lcl.avs_state, ADSP_MODULES_READY_AVS_STATE);
 				break;
 			}
 
@@ -1012,89 +1078,81 @@ int32_t q6core_avcs_load_unload_modules(struct avcs_load_unload_modules_payload
 			pr_err("%s: all modules might be not loaded yet on ADSP\n",
 				__func__);
 	}
-	mutex_lock(&(q6core_lcl.cmd_lock));
-	num_modules = payload->num_modules;
+	mutex_lock(&q6core_lcl.cmd_lock);
 	ocm_core_open();
-
-	if (q6core_lcl.core_handle_q == NULL) {
-		pr_err("%s: apr registration for CORE failed\n", __func__);
-		mutex_unlock(&(q6core_lcl.cmd_lock));
-		return -ENODEV;
+	if (!q6core_lcl.core_handle_q) {
+		ret = -ENODEV;
+		goto unlock_cmd;
 	}
 
-	payload_size = (sizeof(struct avcs_load_unload_modules_sec_payload)
-			* num_modules) + sizeof(uint32_t);
-	packet_size = sizeof(struct avcs_cmd_dynamic_modules) +
-			payload_size - sizeof(uint32_t);
+	payload_size = sizeof(*payload) + num_modules *
+			sizeof(struct avcs_load_unload_modules_sec_payload);
+	packet_size = sizeof(*mod) + payload_size - sizeof(*payload);
 	mod = kzalloc(packet_size, GFP_KERNEL);
-
 	if (!mod) {
-		mutex_unlock(&(q6core_lcl.cmd_lock));
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto unlock_cmd;
 	}
-
-	rsp_payload = kzalloc(payload_size, GFP_KERNEL);
-	if (!rsp_payload) {
-		kfree(mod);
-		mutex_unlock(&(q6core_lcl.cmd_lock));
-		return -ENOMEM;
+	req.response = kzalloc(payload_size, GFP_KERNEL);
+	if (!req.response) {
+		ret = -ENOMEM;
+		goto free_mod;
 	}
+	req.response_size = payload_size;
+	req.num_modules = num_modules;
+	req.opcode = preload_type == AVCS_LOAD_MODULES ?
+		     AVCS_CMD_LOAD_MODULES : AVCS_CMD_UNLOAD_MODULES;
+	req.status = -EINPROGRESS;
+	init_completion(&req.completion);
+	memcpy((u8 *)mod + sizeof(struct apr_hdr) +
+	       sizeof(struct avcs_load_unload_modules_meminfo),
+	       payload, payload_size);
 
-	memcpy((uint8_t *)mod + sizeof(struct apr_hdr) +
-		sizeof(struct avcs_load_unload_modules_meminfo),
-		payload, payload_size);
-
-	mod->hdr.hdr_field =
-			APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+	mod->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
 			APR_HDR_LEN(APR_HDR_SIZE), APR_PKT_VER);
 	mod->hdr.pkt_size = packet_size;
-	mod->hdr.src_port = 0;
-	mod->hdr.dest_port = 0;
-	mod->hdr.token = 0;
-	mod->meminfo.data_payload_addr_lsw = 0;
-	mod->meminfo.data_payload_addr_msw = 0;
-	mod->meminfo.mem_map_handle = 0;
+	mod->hdr.opcode = req.opcode;
 	mod->meminfo.buffer_size = payload_size;
 
-	if (preload_type == AVCS_LOAD_MODULES)
-		mod->hdr.opcode =  AVCS_CMD_LOAD_MODULES;
+	spin_lock_irqsave(&q6core_module_lock, flags);
+	/* Nonzero, unique token; never confuse a late reply with a new load. */
+	do {
+		req.token = ++q6core_module_token;
+	} while (!req.token || req.token == MDF_MAP_TOKEN);
+	mod->hdr.token = req.token;
+	q6core_module_pending = &req;
+	spin_unlock_irqrestore(&q6core_module_lock, flags);
+
+	pr_info_ratelimited("%s: begin cmd=%#x token=%#x count=%u bytes=%zu\n",
+			    __func__, req.opcode, req.token, num_modules, payload_size);
+	ret = apr_send_pkt(q6core_lcl.core_handle_q, (u32 *)mod);
+	if (ret >= 0) {
+		if (!wait_for_completion_timeout(&req.completion,
+						msecs_to_jiffies(TIMEOUT_MS)))
+			ret = -ETIMEDOUT;
+		else
+			ret = req.status;
+	}
+
+	/* Detach under the callback lock before freeing any request storage. */
+	spin_lock_irqsave(&q6core_module_lock, flags);
+	q6core_module_pending = NULL;
+	spin_unlock_irqrestore(&q6core_module_lock, flags);
+
+	if (!ret && req.opcode == AVCS_CMD_LOAD_MODULES)
+		memcpy(payload, req.response, payload_size);
+	if (ret)
+		pr_err_ratelimited("%s: failed cmd=%#x token=%#x ret=%d\n",
+				   __func__, req.opcode, req.token, ret);
 	else
-		mod->hdr.opcode =  AVCS_CMD_UNLOAD_MODULES;
+		pr_info_ratelimited("%s: complete cmd=%#x token=%#x count=%u\n",
+				    __func__, req.opcode, req.token, num_modules);
 
-	q6core_lcl.adsp_status = 0;
-	q6core_lcl.avcs_module_resp_received = 0;
-	ret = apr_send_pkt(q6core_lcl.core_handle_q,
-		(uint32_t *)mod);
-
-	if (ret < 0) {
-		pr_err("%s: modules load/unload failed ret = %d\n",
-			__func__, ret);
-		goto done;
-	}
-
-	ret = wait_event_timeout(q6core_lcl.avcs_module_load_unload_wait,
-				(q6core_lcl.avcs_module_resp_received == 1),
-				msecs_to_jiffies(TIMEOUT_MS));
-	if (!ret) {
-		pr_err("%s wait event timeout for avcs load/unload module\n",
-			__func__);
-		ret = -ETIMEDOUT;
-		goto done;
-	}
-
-	if (q6core_lcl.adsp_status < 0) {
-		pr_err("%s: modules load/unload failed %d\n", __func__,
-				q6core_lcl.adsp_status);
-		ret = q6core_lcl.adsp_status;
-		goto done;
-	} else {
-		if (mod->hdr.opcode == AVCS_CMD_LOAD_MODULES)
-			memcpy(payload, rsp_payload, payload_size);
-	}
-done:
+	kfree(req.response);
+free_mod:
 	kfree(mod);
-	kfree(rsp_payload);
-	mutex_unlock(&(q6core_lcl.cmd_lock));
+unlock_cmd:
+	mutex_unlock(&q6core_lcl.cmd_lock);
 	return ret;
 }
 EXPORT_SYMBOL(q6core_avcs_load_unload_modules);
@@ -2150,7 +2208,6 @@ int __init core_init(void)
 	init_waitqueue_head(&q6core_lcl.avcs_fwk_ver_req_wait);
 	init_waitqueue_head(&q6core_lcl.mdf_map_resp_wait);
 	init_waitqueue_head(&q6core_lcl.lpass_npa_rsc_wait);
-	init_waitqueue_head(&q6core_lcl.avcs_module_load_unload_wait);
 	q6core_lcl.cmd_resp_received_flag = FLAG_NONE;
 	mutex_init(&q6core_lcl.cmd_lock);
 	mutex_init(&q6core_lcl.ver_lock);

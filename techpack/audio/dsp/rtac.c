@@ -363,9 +363,15 @@ static void add_popp(u32 dev_idx, u32 port_id, u32 popp_id)
 {
 	u32 i = 0;
 
-	for (; i < rtac_adm_data.device[dev_idx].num_of_popp; i++)
-		if (rtac_adm_data.device[dev_idx].popp[i].popp == popp_id)
+	for (; i < rtac_adm_data.device[dev_idx].num_of_popp; i++) {
+		if (rtac_adm_data.device[dev_idx].popp[i].popp == popp_id) {
+			rtac_adm_data.device[dev_idx].popp[i].popp_topology =
+				q6asm_get_asm_topology(popp_id);
+			rtac_adm_data.device[dev_idx].popp[i].app_type =
+				q6asm_get_asm_app_type(popp_id);
 			goto done;
+		}
+	}
 
 	if (rtac_adm_data.device[dev_idx].num_of_popp ==
 			RTAC_MAX_ACTIVE_POPP) {
@@ -420,25 +426,19 @@ void rtac_add_adm_device(u32 port_id, u32 copp_id, u32 path_id, u32 popp_id,
 		__func__, rtac_adm_data.num_of_dev, port_id, copp_id);
 
 	mutex_lock(&rtac_adm_mutex);
-	if (rtac_adm_data.num_of_dev == RTAC_MAX_ACTIVE_DEVICES) {
-		pr_err("%s, Can't add anymore RTAC devices!\n", __func__);
-		goto done;
-	}
-
-	/* Check if device already added */
-	if (rtac_adm_data.num_of_dev != 0) {
-		for (; i < rtac_adm_data.num_of_dev; i++) {
-			if (rtac_adm_data.device[i].afe_port == port_id &&
-			    rtac_adm_data.device[i].copp == copp_id) {
-				add_popp(i, port_id, popp_id);
-				goto done;
-			}
-			if (rtac_adm_data.device[i].num_of_popp ==
-						RTAC_MAX_ACTIVE_POPP) {
-				pr_err("%s, Max POPP!\n", __func__);
-				goto done;
-			}
+	/* Search existing endpoints first, even when the device table is full.
+	 * A full POPP list on an unrelated device must not reject this one.
+	 */
+	for (; i < rtac_adm_data.num_of_dev; i++) {
+		if (rtac_adm_data.device[i].afe_port == port_id &&
+		    rtac_adm_data.device[i].copp == copp_id) {
+			add_popp(i, port_id, popp_id);
+			goto done;
 		}
+	}
+	if (rtac_adm_data.num_of_dev >= RTAC_MAX_ACTIVE_DEVICES) {
+		pr_err("%s: Can't add anymore RTAC devices!\n", __func__);
+		goto done;
 	}
 
 	/* Add device */
@@ -481,32 +481,30 @@ done:
 
 static void shift_adm_devices(u32 dev_idx)
 {
-	for (; dev_idx < rtac_adm_data.num_of_dev; dev_idx++) {
-		memcpy(&rtac_adm_data.device[dev_idx],
+	u32 count = rtac_adm_data.num_of_dev;
+
+	if (WARN_ON_ONCE(count >= RTAC_MAX_ACTIVE_DEVICES || dev_idx > count))
+		return;
+	if (dev_idx < count)
+		memmove(&rtac_adm_data.device[dev_idx],
 			&rtac_adm_data.device[dev_idx + 1],
-			sizeof(rtac_adm_data.device[dev_idx]));
-		memset(&rtac_adm_data.device[dev_idx + 1], 0,
-			   sizeof(rtac_adm_data.device[dev_idx]));
-	}
+			(count - dev_idx) * sizeof(rtac_adm_data.device[0]));
+	memset(&rtac_adm_data.device[count], 0,
+	       sizeof(rtac_adm_data.device[0]));
 }
 
 static void shift_popp(u32 copp_idx, u32 popp_idx)
 {
-	for (; popp_idx < rtac_adm_data.device[copp_idx].num_of_popp;
-							popp_idx++) {
-		memcpy(&rtac_adm_data.device[copp_idx].popp[popp_idx].popp,
-			&rtac_adm_data.device[copp_idx].popp[popp_idx + 1].
-			popp, sizeof(uint32_t));
-		memcpy(&rtac_adm_data.device[copp_idx].popp[popp_idx].
-			popp_topology,
-			&rtac_adm_data.device[copp_idx].popp[popp_idx + 1].
-			popp_topology,
-			sizeof(uint32_t));
-		memset(&rtac_adm_data.device[copp_idx].popp[popp_idx + 1].
-			popp, 0, sizeof(uint32_t));
-		memset(&rtac_adm_data.device[copp_idx].popp[popp_idx + 1].
-			popp_topology, 0, sizeof(uint32_t));
-	}
+	struct rtac_adm_data *dev = &rtac_adm_data.device[copp_idx];
+	u32 count = dev->num_of_popp;
+
+	if (WARN_ON_ONCE(count >= RTAC_MAX_ACTIVE_POPP || popp_idx > count))
+		return;
+	/* Move the app_type together with the POPP ID and topology. */
+	if (popp_idx < count)
+		memmove(&dev->popp[popp_idx], &dev->popp[popp_idx + 1],
+			(count - popp_idx) * sizeof(dev->popp[0]));
+	memset(&dev->popp[count], 0, sizeof(dev->popp[0]));
 }
 
 void rtac_remove_adm_device(u32 port_id, u32 copp_id)
@@ -521,14 +519,9 @@ void rtac_remove_adm_device(u32 port_id, u32 copp_id)
 	for (i = 0; i < rtac_adm_data.num_of_dev; i++) {
 		if (rtac_adm_data.device[i].afe_port == port_id &&
 		    rtac_adm_data.device[i].copp == copp_id) {
-			memset(&rtac_adm_data.device[i], 0,
-				   sizeof(rtac_adm_data.device[i]));
 			rtac_adm_data.num_of_dev--;
-
-			if (rtac_adm_data.num_of_dev >= 1) {
-				shift_adm_devices(i);
-				break;
-			}
+			shift_adm_devices(i);
+			break;
 		}
 	}
 
@@ -546,11 +539,9 @@ void rtac_remove_popp_from_adm_devices(u32 popp_id)
 		for (j = 0; j < rtac_adm_data.device[i].num_of_popp; j++) {
 			if (rtac_adm_data.device[i].popp[j].popp ==
 								popp_id) {
-				rtac_adm_data.device[i].popp[j].popp = 0;
-				rtac_adm_data.device[i].popp[j].
-					popp_topology = 0;
 				rtac_adm_data.device[i].num_of_popp--;
 				shift_popp(i, j);
+				j--;
 			}
 		}
 	}

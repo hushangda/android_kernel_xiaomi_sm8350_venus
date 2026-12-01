@@ -43,6 +43,35 @@ REUSE_CONFIG=1 JOBS=24 bash ./build_venus_bsp618.sh
 
 `build_venus_bsp618.sh` requires the source version to be exactly `6.18.65`. The pinned official SukiSU module is verified against the ABI profile during the build.
 
+## Subsequent memory and audio compatibility update
+
+This update includes OCTVM memsw state and MFZ multi-device fixes, ADM/AFE
+calibration selection, RTAC stream bookkeeping, Bluetooth DPCM backend sample
+rates, AVCS reply lifetime validation, and ADSP GLINK/SMEM compatibility
+adapted from the local Venus Linux 5.4.302 implementation.
+
+The checked-in verified configuration is synchronized with the latest tested
+6.18.65 build. For that configuration, provide the following device-matched
+firmware in the directory specified by `CONFIG_EXTRA_FIRMWARE_DIR` (adjust the
+path for another build machine):
+
+- `st_fts_k2.ftb`
+- `aw8697_haptic.bin`
+- `cs35l41-dsp1-spk-prot-revb2.wmfw`
+- `cs35l41-dsp1-spk-prot-revb2.bin`
+- `cs35l41-dsp1-spk-prot-RCV-revb2.bin`
+
+Use the original device/vendor firmware; the additional vendor binaries and
+device logs are not part of this source update. Do not substitute another
+device's speaker calibration.
+
+All seven new source-level regression tests under
+`tools/testing/selftests/venus/` passed, as did the complete build and official
+SukiSU ABI checks. The latest GLINK compatibility build completed a temporary
+boot and a 242-second idle/PCM smoke test. LDAC playback and long-duration
+stability remain unverified for this build; do not treat it as a stable release.
+The preceding Bluetooth test builds exhibited unexpected reboots.
+
 ## Verified build artifact provenance
 
 The final tested kernel artifacts and logs remain in:

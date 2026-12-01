@@ -2187,9 +2187,11 @@ int msm_pcm_routing_reg_phy_compr_stream(int fe_id, int perf_mode,
 					num_copps++;
 				}
 			}
-			if (passthr_mode != COMPRESSED_PASSTHROUGH_DSD
-			    && passthr_mode != COMPRESSED_PASSTHROUGH_GEN
-			    && passthr_mode != COMPRESSED_PASSTHROUGH_IEC61937)
+			if ((port_id == HDMI_RX || port_id == DISPLAY_PORT_RX ||
+			     port_id == HDMI_RX_MS) &&
+			    passthr_mode != COMPRESSED_PASSTHROUGH_DSD &&
+			    passthr_mode != COMPRESSED_PASSTHROUGH_GEN &&
+			    passthr_mode != COMPRESSED_PASSTHROUGH_IEC61937)
 				msm_routing_send_device_pp_params(port_id,
 				copp_idx, fe_id);
 		}
