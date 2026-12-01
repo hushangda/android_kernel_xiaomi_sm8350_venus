@@ -1488,6 +1488,16 @@ config XIAOMI_MFZ
 	  the MFZ enable, quota, compressed bytes, idle and backing statistics.
 	  The native writeback I/O quota still applies to all classes.
 
+config XIAOMI_OCTVM_MEMSW_STATE
+	bool "Xiaomi OCTVM memory/swap pressure event device"
+	depends on SWAP
+	default n
+	help
+	  Provide the legacy xiaomi_memsw_state misc device used by OCTVM.
+	  Report real available free/file and swap pages in KiB through
+	  threshold ioctls and poll/read notifications. No automatic reclaim
+	  or freezing is performed by this device.
+
 config XIAOMI_MIMD_MEMCG_RECLAIM
 	bool "Xiaomi MIMD per-memcg reclaim"
 	depends on XIAOMI_MEMCG_RECLAIM

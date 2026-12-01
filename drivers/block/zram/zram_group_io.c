@@ -87,6 +87,9 @@ static int zram_group_scan_slots(struct zram *zram, struct mem_cgroup *memcg,
         u32 size;
         bool eligible;
 
+        /* Sparse ownership scans can skip millions of slots. */
+        if (!(index & 1023))
+            cond_resched();
         if (cancelled && cancelled(context)) {
             ret = -EINTR;
             break;
@@ -196,11 +199,8 @@ int mi_zram_group_io(struct mem_cgroup *memcg, u64 bytes, bool write,
                      bool (*cancelled)(void *), void *context)
 {
     struct zram *zram;
-    struct zram_pp_ctl *pp_ctl = NULL;
-    struct zram_wb_ctl *wb_ctl = NULL;
-    u64 processed = 0;
     int id, ret = 0;
-    bool found = false;
+    bool found = false, busy = false;
 
     if (!memcg || !done || ratio > 100)
         return -EINVAL;
@@ -210,14 +210,27 @@ int mi_zram_group_io(struct mem_cgroup *memcg, u64 bytes, bool write,
 
     mutex_lock(&zram_index_mutex);
     idr_for_each_entry(&zram_index_idr, zram, id) {
+        struct zram_pp_ctl *pp_ctl = NULL;
+        struct zram_wb_ctl *wb_ctl = NULL;
+        u64 processed = 0;
+
+        if (*done >= bytes)
+            break;
+        if (cancelled && cancelled(context)) {
+            ret = -EINTR;
+            break;
+        }
         down_read(&zram->init_lock);
         if (!init_done(zram) || !zram->group_enabled ||
             !zram->backing_dev || !zram->bdev)
             goto next_device;
         found = true;
 
+        /* A memcg can own slots on more than one swap device. A busy
+         * device must not prevent an independent device from progressing.
+         */
         if (atomic_xchg(&zram->pp_in_progress, 1)) {
-            ret = -EAGAIN;
+            busy = true;
             goto next_device;
         }
 
@@ -235,8 +248,8 @@ int mi_zram_group_io(struct mem_cgroup *memcg, u64 bytes, bool write,
             }
         }
 
-        ret = zram_group_scan_slots(zram, memcg, bytes, write, ratio,
-                                    pp_ctl, cancelled, context);
+        ret = zram_group_scan_slots(zram, memcg, bytes - *done, write,
+                                    ratio, pp_ctl, cancelled, context);
         if (ret)
             goto finish_device;
 
@@ -256,18 +269,23 @@ int mi_zram_group_io(struct mem_cgroup *memcg, u64 bytes, bool write,
 
 finish_device:
         release_pp_ctl(zram, pp_ctl);
-        pp_ctl = NULL;
         release_wb_ctl(wb_ctl);
-        wb_ctl = NULL;
         atomic_set(&zram->pp_in_progress, 0);
+        *done += processed;
 next_device:
         up_read(&zram->init_lock);
-        if (found || ret)
+        if (ret)
             break;
     }
     mutex_unlock(&zram_index_mutex);
 
-    *done = processed;
-    return !found && !ret ? -ENODEV : ret;
+    if (ret)
+        return ret;
+    if (!found)
+        return -ENODEV;
+    /* Report contention when some of the requested bytes are still
+     * outstanding; successful transfers remain accounted in *done.
+     */
+    return busy && *done < bytes ? -EAGAIN : 0;
 }
 EXPORT_SYMBOL_GPL(mi_zram_group_io);

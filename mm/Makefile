@@ -106,6 +106,7 @@ obj-$(CONFIG_MEMCG_V1) += memcontrol-v1.o
 obj-$(CONFIG_MEMCG) += memcontrol.o vmpressure.o
 obj-$(CONFIG_XIAOMI_MEMCG_RECLAIM) += mi_memcg.o mi_memcg_core.o mi_memcg_policy.o
 obj-$(CONFIG_XIAOMI_MIMD_MEMCG_RECLAIM) += mi_memcg_mimd.o
+obj-$(CONFIG_XIAOMI_OCTVM_MEMSW_STATE) += mi_memsw_state.o
 ifdef CONFIG_SWAP
 obj-$(CONFIG_MEMCG) += swap_cgroup.o
 endif

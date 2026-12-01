@@ -207,3 +207,46 @@ directory. Runtime observations, production-function fixtures and independent
 file-backed test-device data verification are separate evidence. Boot success
 alone does not prove automatic ExtM service operation, long-term flash wear,
 all memory-pressure paths or all per-memcg prefetch races.
+
+Multi-device group I/O
+---------------------
+
+A memory cgroup can own swap slots on multiple ZRAM devices. Group
+writeback and prefetch now continue past an eligible device with no
+matching slots, accumulate the actual transferred bytes, and scan each
+remaining device with the residual request. A busy device does not block
+an independent device; if bytes remain outstanding, contention is
+reported with EAGAIN. Fatal scan/I/O errors retain completed-byte
+accounting. Sparse scans yield periodically without the slot lock.
+
+OCTVM memory/swap state
+----------------------
+
+CONFIG_XIAOMI_OCTVM_MEMSW_STATE restores the legacy misc device named
+xiaomi_memsw_state. The original Xiaomi interface is documented by
+drivers/staging/android/memsw_state.{c,h} in the GPL sdm845 tree at
+87e0a6c85f02d734dd3970e67b27782a268a45c5; the current ROM's
+liboctvm_drv.so confirms the same LP64 ioctl numbers and 40-byte event.
+The 0xae11..0xae16 commands pass pointers for get/set memory and swap
+thresholds and per-reader protocol version. Thresholds are global KiB;
+zero disables the corresponding channel. Read and poll are level
+triggered and the event carries live counters. Native padding is zeroed;
+ILP32 receives its 20-byte layout. Read-only open is restricted by the
+device group or CAP_SYS_ADMIN, in addition to normal DAC/SELinux rules.
+The legacy free-memory metric is free pages above reserves plus file
+pages excluding swapcache; it is not MemAvailable. Underflow/overflow
+are saturated. The driver only reports pressure, never performs reclaim
+or freezes tasks. Deferrable freezable work samples every 500 ms while
+readers and nonzero thresholds exist; the last close disarms it.
+
+The old OCTVM freezer requires a genuine legacy freezer mount, not
+aliases for v2 files. A separate v1 freezer test mount successfully
+froze and thawed an isolated child while the existing v2 freezer
+remained present. ROM init must set up its separate mount before mcd
+initialization; do not mount tmpfs over /sys/fs/cgroup. The existing
+system_ext file init.milletmonitor.rc contains such a legacy tmpfs
+overlay under its millet property trigger. The ROM-side fix is separate
+from this kernel tree. MFZ automatic activation likewise remains
+userspace policy: the examined ExtendMImpl and MemoryFreezeStubImpl
+use persist.sys.mfz.enable and cloud control. Do not force an arbitrary
+production backing reservation from the kernel.
