@@ -551,8 +551,43 @@ static int mi_worker_stat_show(struct seq_file *m, void *v)
 	return 0;
 }
 
+#ifdef CONFIG_XIAOMI_ANNO_WRITEBACK
+/* Xiaomi legacy aliases set a class on nonzero writes; control=0 clears it. */
+static u64 mi_anno_read(struct cgroup_subsys_state *css, struct cftype *cft)
+{
+	return mi_memcg_anno_class(mem_cgroup_from_css(css));
+}
+
+static int mi_anno_write(struct cgroup_subsys_state *css, struct cftype *cft,
+			 u64 val)
+{
+	struct mi_memcg *data = mi_memcg_data(mem_cgroup_from_css(css));
+
+	if (!css->parent)
+		return -EPERM;
+	if (cft->private) {
+		if (!val)
+			return 0;
+		val = cft->private;
+	} else if (val > MI_ANNO_FREEZE) {
+		return -EINVAL;
+	}
+
+	WRITE_ONCE(data->anno_writeback, (u32)val);
+	return 0;
+}
+#endif
+
 /* Only controls with a complete backend are exposed. Writeback/cache follow. */
 static struct cftype mi_policy_files[] = {
+#ifdef CONFIG_XIAOMI_ANNO_WRITEBACK
+	{ .name = "anno_writeback_enable", .private = MI_ANNO_FREEZE,
+	  .write_u64 = mi_anno_write, .read_u64 = mi_anno_read },
+	{ .name = "anno_writeback_protected", .private = MI_ANNO_PROTECTED,
+	  .write_u64 = mi_anno_write, .read_u64 = mi_anno_read },
+	{ .name = "anno_writeback_control", .write_u64 = mi_anno_write,
+	  .read_u64 = mi_anno_read },
+#endif
 	{ .name = "mctrl.name", .write = mi_name_write, .seq_show = mi_name_show },
 	{ .name = "mctrl.score", .private = MI_SCORE,
 	  .write_u64 = mi_policy_write, .read_u64 = mi_policy_read },

@@ -155,14 +155,14 @@ struct lsm_session_cmd_set_params_v2 {
 	struct apr_hdr apr_hdr;
 	uint32_t payload_size;
 	struct mem_mapping_hdr mem_hdr;
-	u32 param_data[0];
+	u8 param_data[];
 } __packed;
 
 struct lsm_session_cmd_set_params_v3 {
 	struct apr_hdr apr_hdr;
 	struct mem_mapping_hdr mem_hdr;
 	uint32_t payload_size;
-	u32 param_data[0];
+	u8 param_data[];
 } __packed;
 
 struct lsm_session_cmd_get_params_v2 {
@@ -220,12 +220,12 @@ struct lsm_param_media_fmt_v2 {
 struct lsm_param_multi_snd_model_conf_levels {
 	uint32_t model_id;
 	uint32_t num_keywords;
-	uint32_t confidence_levels[0];
+	uint32_t confidence_levels[];
 } __packed;
 
 struct lsm_param_confidence_levels {
 	uint8_t num_confidence_levels;
-	uint8_t confidence_levels[0];
+	uint8_t confidence_levels[];
 } __packed;
 
 struct lsm_param_epd_thres {

@@ -3845,6 +3845,9 @@ static struct cal_block_data *afe_find_cal(int cal_index, int port_id)
 	list_for_each_safe(ptr, next,
 			   &this_afe.cal_data[cal_index]->cal_blocks) {
 		cal_block = list_entry(ptr, struct cal_block_data, list);
+		if (!cal_block->cal_info || !cal_block->cal_data.size ||
+		    cal_utils_is_cal_stale(cal_block))
+			continue;
 		afe_cal_info = cal_block->cal_info;
 		pr_debug("%s: acdb_id %d dev_acdb_id %d sample_rate %d afe_sample_rates %d\n",
 			__func__, afe_cal_info->acdb_id,
@@ -3860,7 +3863,6 @@ static struct cal_block_data *afe_find_cal(int cal_index, int port_id)
 			goto exit;
 		}
 	}
-	pr_info("%s: no matching cal_block found\n", __func__);
 	cal_block = NULL;
 
 exit:
@@ -3902,9 +3904,21 @@ static int send_afe_cal_type(int cal_index, int port_id)
 		cal_block = cal_utils_get_only_cal_block(
 				this_afe.cal_data[cal_index]);
 
-	if (cal_block == NULL || cal_utils_is_cal_stale(cal_block)) {
-		pr_err_ratelimited("%s cal_block not found!!\n", __func__);
-		ret = -EINVAL;
+	if (!cal_block || !cal_block->cal_data.size ||
+	    cal_utils_is_cal_stale(cal_block)) {
+		/* The legacy common-TX lookup may miss on an LSM-only port.
+		 * Keep the real error for the caller's LSM fallback.
+		 */
+		if (cal_index == AFE_COMMON_TX_CAL && q6afe_is_afe_lsm_port(port_id))
+			pr_debug("%s: common TX absent; try LSM port=0x%x acdb=%d rate=%u\n",
+				 __func__, port_id, this_afe.dev_acdb_id[afe_port_index],
+				 this_afe.afe_sample_rates[afe_port_index]);
+		else
+			pr_err_ratelimited("%s: no fresh cal index=%d port=0x%x acdb=%d rate=%u\n",
+				__func__, cal_index, port_id,
+				this_afe.dev_acdb_id[afe_port_index],
+				this_afe.afe_sample_rates[afe_port_index]);
+		ret = -ENOENT;
 		goto unlock;
 	}
 
@@ -3918,11 +3932,17 @@ static int send_afe_cal_type(int cal_index, int port_id)
 		goto unlock;
 	}
 	ret = afe_send_cal_block(port_id, cal_block);
-	if (ret < 0)
+	if (ret) {
 		pr_err("%s: No cal sent for cal_index %d, port_id = 0x%x! ret %d\n",
 			__func__, cal_index, port_id, ret);
-
-	cal_utils_mark_cal_used(cal_block);
+	} else {
+		/* A failed DSP transfer must not consume a fresh calibration. */
+		cal_utils_mark_cal_used(cal_block);
+		if (cal_index == AFE_LSM_TX_CAL)
+			pr_info_ratelimited("%s: LSM cal applied port=0x%x acdb=%d rate=%u size=%zd\n",
+				__func__, port_id, this_afe.dev_acdb_id[afe_port_index],
+				this_afe.afe_sample_rates[afe_port_index], cal_block->cal_data.size);
+	}
 
 unlock:
 	mutex_unlock(&this_afe.cal_data[cal_index]->lock);

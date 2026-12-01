@@ -132,14 +132,16 @@ static void handle_qbg_dump_message(struct battery_dbg_dev *bd,
 {
 	u32 buf_len;
 
-	if (len > sizeof(bd->qbg_dump)) {
-		pr_err("Incorrect length received: %zu expected: %u\n", len,
+	if (len < offsetof(struct qbg_context_resp_msg, buf) ||
+	    len > sizeof(bd->qbg_dump)) {
+		pr_err("Incorrect length received: %zu expected: %zu\n", len,
 			sizeof(bd->qbg_dump));
 		return;
 	}
 
 	buf_len = resp_msg->length;
-	if (buf_len > sizeof(bd->qbg_dump.buf)) {
+	if (buf_len > sizeof(bd->qbg_dump.buf) ||
+	    buf_len > len - offsetof(struct qbg_context_resp_msg, buf)) {
 		pr_err("Incorrect buffer length: %u\n", buf_len);
 		return;
 	}
@@ -239,6 +241,9 @@ static int battery_dbg_callback(void *priv, void *data, size_t len)
 	struct pmic_glink_hdr *hdr = data;
 	struct battery_dbg_dev *bd = priv;
 
+	if (len < sizeof(*hdr))
+		return -EINVAL;
+
 	pr_debug("owner: %u type: %u opcode: %#x len: %zu\n", hdr->owner,
 		hdr->type, hdr->opcode, len);
 
@@ -323,7 +328,7 @@ static int active_show(struct seq_file *s, void *unused)
 
 	voter_mask = v->data.active_voter_mask;
 
-	seq_printf(s, "%#x\n", voter_mask);
+	seq_printf(s, "%#lx\n", voter_mask);
 
 	return 0;
 }
@@ -659,7 +664,7 @@ static void battery_dbg_add_debugfs(struct battery_dbg_dev *bd)
 #endif
 
 static ssize_t qbg_blob_write(struct file *filp, struct kobject *kobj,
-				    struct bin_attribute *attr, char *buf,
+				    const struct bin_attribute *attr, char *buf,
 				    loff_t pos, size_t count)
 {
 	int rc;
@@ -674,7 +679,7 @@ static ssize_t qbg_blob_write(struct file *filp, struct kobject *kobj,
 }
 
 static ssize_t qbg_blob_read(struct file *filp, struct kobject *kobj,
-				      struct bin_attribute *attr, char *buf,
+				      const struct bin_attribute *attr, char *buf,
 				      loff_t pos, size_t count)
 {
 	struct device *dev = kobj_to_dev(kobj);
@@ -749,19 +754,16 @@ out:
 	return rc;
 }
 
-static int battery_dbg_remove(struct platform_device *pdev)
+static void battery_dbg_remove(struct platform_device *pdev)
 {
 	struct battery_dbg_dev *bd = platform_get_drvdata(pdev);
 	int rc;
 
+	device_remove_bin_file(bd->dev, &qbg_blob);
 	debugfs_remove_recursive(bd->debugfs_dir);
 	rc = pmic_glink_unregister_client(bd->client);
-	if (rc < 0) {
+	if (rc < 0)
 		pr_err("Error unregistering from pmic_glink, rc=%d\n", rc);
-		return rc;
-	}
-
-	return 0;
 }
 
 static const struct of_device_id battery_dbg_match_table[] = {

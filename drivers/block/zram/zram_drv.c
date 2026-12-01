@@ -154,7 +154,69 @@ static void clear_slot_flag(struct zram *zram, u32 index,
 	zram->table[index].attr.flags &= ~BIT(flag);
 }
 
+/* Classification belongs to the slot and survives writeback/prefetch. */
+static u32 zram_anno_class(struct zram *zram, u32 index)
+{
+#ifdef CONFIG_XIAOMI_ANNO_WRITEBACK
+	if (test_slot_flag(zram, index, ZRAM_ANNO_PROTECTED))
+		return MI_ANNO_PROTECTED;
+	if (test_slot_flag(zram, index, ZRAM_ANNO_FREEZE))
+		return MI_ANNO_FREEZE;
+#endif
+	return MI_ANNO_NORMAL;
+}
+
+static void zram_anno_set_class(struct zram *zram, u32 index, u32 class)
+{
+#ifdef CONFIG_XIAOMI_ANNO_WRITEBACK
+	u32 old = zram_anno_class(zram, index);
+#ifdef CONFIG_XIAOMI_MFZ
+	u32 count = (zram->table[index].attr.flags >> ZRAM_IDLE_COUNT_SHIFT) &
+		ZRAM_IDLE_COUNT_MASK;
+	u32 bytes = zram->table[index].attr.flags & (BIT(ZRAM_FLAG_SHIFT) - 1);
+
+	if (old != class && !test_slot_flag(zram, index, ZRAM_WB)) {
+		if (old == MI_ANNO_FREEZE) {
+			atomic64_sub(bytes, &zram->stats.mfz_compr_data_size);
+			if (count && count <= ZRAM_IDLE_COUNT_MAX)
+				atomic64_dec(&zram->stats.mfz_idle_pages[count - 1]);
+		} else if (class == MI_ANNO_FREEZE) {
+			atomic64_add(bytes, &zram->stats.mfz_compr_data_size);
+			if (count && count <= ZRAM_IDLE_COUNT_MAX)
+				atomic64_inc(&zram->stats.mfz_idle_pages[count - 1]);
+		}
+	}
+#endif
+
+	if (old == class)
+		return;
+	if (old == MI_ANNO_PROTECTED) {
+		clear_slot_flag(zram, index, ZRAM_ANNO_PROTECTED);
+		atomic64_dec(&zram->stats.anno_protected_slots);
+	} else if (old == MI_ANNO_FREEZE) {
+		clear_slot_flag(zram, index, ZRAM_ANNO_FREEZE);
+		atomic64_dec(&zram->stats.anno_freeze_slots);
+	}
+	if (class == MI_ANNO_PROTECTED) {
+		set_slot_flag(zram, index, ZRAM_ANNO_PROTECTED);
+		atomic64_inc(&zram->stats.anno_protected_slots);
+	} else if (class == MI_ANNO_FREEZE) {
+		set_slot_flag(zram, index, ZRAM_ANNO_FREEZE);
+		atomic64_inc(&zram->stats.anno_freeze_slots);
+	}
+#endif
+}
+
 #ifdef CONFIG_ZRAM_WRITEBACK
+static bool zram_anno_writeback_allowed(struct zram *zram, u32 index,
+				       bool mf_only)
+{
+	u32 class = zram_anno_class(zram, index);
+
+	return class != MI_ANNO_PROTECTED &&
+	       (!mf_only || class == MI_ANNO_FREEZE);
+}
+
 static u32 get_slot_idle_count(struct zram *zram, u32 index)
 {
 	return (zram->table[index].attr.flags >> ZRAM_IDLE_COUNT_SHIFT) &
@@ -175,6 +237,14 @@ static void set_slot_idle_count(struct zram *zram, u32 index, u32 count)
 
 	if (old)
 		atomic64_dec(&zram->stats.idle_pages[old - 1]);
+#ifdef CONFIG_XIAOMI_MFZ
+	if (zram_anno_class(zram, index) == MI_ANNO_FREEZE) {
+		if (old)
+			atomic64_dec(&zram->stats.mfz_idle_pages[old - 1]);
+		if (count)
+			atomic64_inc(&zram->stats.mfz_idle_pages[count - 1]);
+	}
+#endif
 	zram->table[index].attr.flags &= ~mask;
 	zram->table[index].attr.flags |= count << ZRAM_IDLE_COUNT_SHIFT;
 	if (count)
@@ -202,6 +272,20 @@ static void clear_slot_idle(struct zram *zram, u32 index)
 static size_t get_slot_size(struct zram *zram, u32 index)
 {
 	return zram->table[index].attr.flags & (BIT(ZRAM_FLAG_SHIFT) - 1);
+}
+
+static void zram_mfz_resident_account(struct zram *zram, u32 index, bool add)
+{
+#ifdef CONFIG_XIAOMI_MFZ
+	if (zram_anno_class(zram, index) == MI_ANNO_FREEZE) {
+		if (add)
+			atomic64_add(get_slot_size(zram, index),
+				     &zram->stats.mfz_compr_data_size);
+		else
+			atomic64_sub(get_slot_size(zram, index),
+				     &zram->stats.mfz_compr_data_size);
+	}
+#endif
 }
 
 static void set_slot_size(struct zram *zram, u32 index, size_t size)
@@ -258,9 +342,17 @@ static inline void zram_memcg_set(struct zram *zram, u32 index,
 {
 	struct mem_cgroup *memcg;
 
-	if (!zram->group_enabled)
+	if (!zram->group_enabled && !IS_ENABLED(CONFIG_XIAOMI_ANNO_WRITEBACK))
 		return;
 	memcg = mi_memcg_get_swap_page(source_page);
+#ifdef CONFIG_XIAOMI_ANNO_WRITEBACK
+	zram_anno_set_class(zram, index, mi_memcg_anno_class(memcg));
+#endif
+	if (!zram->group_enabled) {
+		if (memcg)
+			css_put(&memcg->css);
+		return;
+	}
 	zram->table[index].memcg = memcg;
 	mi_memcg_zram_add(memcg, get_slot_size(zram, index), false);
 }
@@ -704,11 +796,21 @@ static ssize_t bd_stat_show(struct device *dev, struct device_attribute *attr,
 	ssize_t ret;
 
 	guard(rwsem_read)(&zram->init_lock);
+#ifdef CONFIG_XIAOMI_MFZ
+	ret = sysfs_emit(buf, "%8llu %8llu %8llu %8llu %8llu %8llu\n",
+			 FOUR_K((u64)atomic64_read(&zram->stats.bd_count)),
+			 FOUR_K((u64)atomic64_read(&zram->stats.bd_reads)),
+			 FOUR_K((u64)atomic64_read(&zram->stats.bd_writes)),
+			 FOUR_K((u64)atomic64_read(&zram->stats.mf_bd_count)),
+			 FOUR_K((u64)atomic64_read(&zram->stats.mf_bd_reads)),
+			 FOUR_K((u64)atomic64_read(&zram->stats.mf_bd_writes)));
+#else
 	ret = sysfs_emit(buf,
 			 "%8llu %8llu %8llu\n",
 			 FOUR_K((u64)atomic64_read(&zram->stats.bd_count)),
 			 FOUR_K((u64)atomic64_read(&zram->stats.bd_reads)),
 			 FOUR_K((u64)atomic64_read(&zram->stats.bd_writes)));
+#endif
 
 	return ret;
 }
@@ -865,6 +967,12 @@ static void reset_bdev(struct zram *zram)
 	zram->bitmap = NULL;
 	kvfree(zram->bd_refs);
 	zram->bd_refs = NULL;
+	zram->nr_pages = 0;
+#ifdef CONFIG_XIAOMI_MFZ
+	kvfree(zram->mfz_bitmap);
+	zram->mfz_bitmap = NULL;
+	zram->mfz_disk_quota = 0;
+#endif
 }
 
 static ssize_t backing_dev_show(struct device *dev,
@@ -903,6 +1011,9 @@ static ssize_t backing_dev_store(struct device *dev,
 	unsigned int bitmap_sz;
 	unsigned long nr_pages, *bitmap = NULL;
 	refcount_t *bd_refs = NULL;
+#ifdef CONFIG_XIAOMI_MFZ
+	unsigned long *mfz_bitmap = NULL;
+#endif
 	int err;
 	struct zram *zram = dev_to_zram(dev);
 
@@ -973,6 +1084,13 @@ static ssize_t backing_dev_store(struct device *dev,
 		goto out;
 	}
 
+#ifdef CONFIG_XIAOMI_MFZ
+	mfz_bitmap = kvzalloc(bitmap_sz, GFP_KERNEL);
+	if (!mfz_bitmap) {
+		err = -ENOMEM;
+		goto out;
+	}
+#endif
 	reset_bdev(zram);
 
 	zram->bdev = I_BDEV(inode);
@@ -980,6 +1098,9 @@ static ssize_t backing_dev_store(struct device *dev,
 	zram->bitmap = bitmap;
 	zram->bd_refs = bd_refs;
 	zram->nr_pages = nr_pages;
+#ifdef CONFIG_XIAOMI_MFZ
+	zram->mfz_bitmap = mfz_bitmap;
+#endif
 
 	pr_info("setup backing device %s\n", file_name);
 	kfree(file_name);
@@ -988,6 +1109,9 @@ static ssize_t backing_dev_store(struct device *dev,
 out:
 	kvfree(bitmap);
 	kvfree(bd_refs);
+#ifdef CONFIG_XIAOMI_MFZ
+	kvfree(mfz_bitmap);
+#endif
 
 	if (backing_dev)
 		filp_close(backing_dev, NULL);
@@ -997,18 +1121,62 @@ out:
 	return err;
 }
 
-static unsigned long zram_reserve_bdev_block(struct zram *zram)
+/* Class is immutable while a caller holds a physical block reference. */
+static bool zram_mfz_block(struct zram *zram, unsigned long blk_idx)
 {
-	unsigned long blk_idx;
+#ifdef CONFIG_XIAOMI_MFZ
+	return test_bit(blk_idx, zram->mfz_bitmap);
+#else
+	return false;
+#endif
+}
 
+static void zram_account_bdev_read(struct zram *zram, unsigned long blk_idx)
+{
+	atomic64_inc(&zram->stats.bd_reads);
+#ifdef CONFIG_XIAOMI_MFZ
+	if (zram_mfz_block(zram, blk_idx))
+		atomic64_inc(&zram->stats.mf_bd_reads);
+#endif
+}
+
+static int zram_reserve_bdev_block(struct zram *zram, bool freeze,
+				  unsigned long *result)
+{
+	unsigned long blk_idx, flags;
+	int ret = 0;
+
+	*result = INVALID_BDEV_BLOCK;
+	spin_lock_irqsave(&zram->bdev_lock, flags);
+#ifdef CONFIG_XIAOMI_MFZ
+	/* Count physical allocations, not only completed slot writebacks. */
+	if (zram->mfz_enable && !freeze &&
+	    atomic64_read(&zram->stats.bd_count) -
+	    atomic64_read(&zram->stats.mf_bd_count) >=
+	    zram->nr_pages - zram->mfz_disk_quota) {
+		ret = -EDQUOT;
+		goto out;
+	}
+#endif
 	blk_idx = find_next_zero_bit(zram->bitmap, zram->nr_pages, 0);
-	if (blk_idx == zram->nr_pages)
-		return INVALID_BDEV_BLOCK;
+	if (blk_idx == zram->nr_pages) {
+		ret = -ENOSPC;
+		goto out;
+	}
 
 	set_bit(blk_idx, zram->bitmap);
+#ifdef CONFIG_XIAOMI_MFZ
+	if (freeze) {
+		set_bit(blk_idx, zram->mfz_bitmap);
+		atomic64_inc(&zram->stats.mf_bd_count);
+	}
+#endif
 	refcount_set(&zram->bd_refs[blk_idx], 1);
 	atomic64_inc(&zram->stats.bd_count);
-	return blk_idx;
+	*result = blk_idx;
+out:
+	spin_unlock_irqrestore(&zram->bdev_lock, flags);
+	return ret;
 }
 
 /* Caller holds the slot lock while acquiring an additional live block ref. */
@@ -1021,6 +1189,7 @@ static bool zram_get_bdev_block(struct zram *zram, unsigned long blk_idx)
 
 static void zram_release_bdev_block(struct zram *zram, unsigned long blk_idx)
 {
+	unsigned long flags;
 	int was_set;
 
 	if (WARN_ON_ONCE(blk_idx >= zram->nr_pages))
@@ -1029,10 +1198,17 @@ static void zram_release_bdev_block(struct zram *zram, unsigned long blk_idx)
 	if (!refcount_dec_and_test(&zram->bd_refs[blk_idx]))
 		return;
 
+	spin_lock_irqsave(&zram->bdev_lock, flags);
 	was_set = test_and_clear_bit(blk_idx, zram->bitmap);
 	WARN_ON_ONCE(!was_set);
-	if (was_set)
+	if (was_set) {
+#ifdef CONFIG_XIAOMI_MFZ
+		if (test_and_clear_bit(blk_idx, zram->mfz_bitmap))
+			atomic64_dec(&zram->stats.mf_bd_count);
+#endif
 		atomic64_dec(&zram->stats.bd_count);
+	}
+	spin_unlock_irqrestore(&zram->bdev_lock, flags);
 }
 
 static void release_wb_req(struct zram_wb_req *req)
@@ -1081,6 +1257,7 @@ struct zram_wb_ctl *init_wb_ctl(struct zram *zram)
 	wb_ctl->pages_submitted = 0;
 	wb_ctl->idle_min = 0;
 	wb_ctl->extm = false;
+	wb_ctl->mf_only = false;
 
 	for (i = 0; i < zram->wb_batch_size; i++) {
 		struct zram_wb_req *req;
@@ -1175,6 +1352,10 @@ static int zram_writeback_complete(struct zram *zram, struct zram_wb_req *req,
 	}
 
 	atomic64_inc(&zram->stats.bd_writes);
+#ifdef CONFIG_XIAOMI_MFZ
+	if (zram_mfz_block(zram, req->blk_idx))
+		atomic64_inc(&zram->stats.mf_bd_writes);
+#endif
 	slot_lock(zram, index);
 	/*
 	 * We release slot lock during writeback so slot can change under us:
@@ -1192,6 +1373,7 @@ static int zram_writeback_complete(struct zram *zram, struct zram_wb_req *req,
 	if (test_slot_flag(zram, index, ZRAM_HUGE))
 		atomic64_dec(&zram->stats.huge_pages);
 	atomic64_sub(get_slot_size(zram, index), &zram->stats.compr_data_size);
+	zram_mfz_resident_account(zram, index, false);
 #ifdef CONFIG_XIAOMI_MEMCG_RECLAIM
 	mi_memcg_zram_replace(zram->table[index].memcg,
 			      get_slot_size(zram, index), PAGE_SIZE,
@@ -1352,6 +1534,7 @@ int zram_prefetch_cache_reuse(struct zram *zram, u32 index)
 		atomic64_dec(&zram->stats.huge_pages);
 	atomic64_sub(get_slot_size(zram, index),
 		     &zram->stats.compr_data_size);
+	zram_mfz_resident_account(zram, index, false);
 #ifdef CONFIG_XIAOMI_MEMCG_RECLAIM
 	mi_memcg_zram_replace(zram->table[index].memcg,
 			      get_slot_size(zram, index), PAGE_SIZE,
@@ -1439,6 +1622,7 @@ static int zram_populate_table(struct zram *zram, struct page *page,
 #endif
 	clear_slot_flag(zram, index, ZRAM_WB);
 	set_slot_handle(zram, index, handle);
+	zram_mfz_resident_account(zram, index, true);
 	atomic64_add(size, &zram->stats.compr_data_size);
 	if (test_slot_flag(zram, index, ZRAM_HUGE))
 		atomic64_inc(&zram->stats.huge_pages);
@@ -1516,7 +1700,7 @@ static int zram_prefetch_from_bdev(struct zram *zram, struct page *page,
 		return -ENOMEM;
 	}
 
-	atomic64_inc(&zram->stats.bd_reads);
+	zram_account_bdev_read(zram, blk_idx);
 
 	req->zram = zram;
 	req->index = index;
@@ -1671,15 +1855,6 @@ int zram_writeback_slots(struct zram *zram,
 			release_pp_slot(zram, pps);
 			break;
 		}
-		if (blk_idx == INVALID_BDEV_BLOCK) {
-			blk_idx = zram_reserve_bdev_block(zram);
-			if (blk_idx == INVALID_BDEV_BLOCK) {
-				ret = -ENOSPC;
-				release_pp_slot(zram, pps);
-				break;
-			}
-		}
-
 		index = pps->index;
 		slot_lock(zram, index);
 		/*
@@ -1689,6 +1864,11 @@ int zram_writeback_slots(struct zram *zram,
 		 * post-process them.
 		 */
 		if (!test_slot_flag(zram, index, ZRAM_PP_SLOT))
+			goto next;
+		/* Every writeback caller, including group I/O and cache reuse,
+		 * must honor the original slot classification.
+		 */
+		if (!zram_anno_writeback_allowed(zram, index, wb_ctl->mf_only))
 			goto next;
 		if (wb_ctl->extm &&
 		    (!test_slot_flag(zram, index, ZRAM_IDLE) ||
@@ -1709,6 +1889,16 @@ int zram_writeback_slots(struct zram *zram,
 		if (err) {
 			ret = err;
 			goto next;
+		}
+		err = zram_reserve_bdev_block(zram,
+			zram_anno_class(zram, index) == MI_ANNO_FREEZE, &blk_idx);
+		if (err == -EDQUOT)
+			goto next; /* Reserved capacity remains available for freeze. */
+		if (err) {
+			ret = err;
+			slot_unlock(zram, index);
+			release_pp_slot(zram, pps);
+			break;
 		}
 		slot_unlock(zram, index);
 
@@ -1862,7 +2052,8 @@ int scan_slots_for_writeback(struct zram *zram, u32 mode,
 			goto next;
 
 		if (test_slot_flag(zram, index, ZRAM_WB) ||
-		    test_slot_flag(zram, index, ZRAM_SAME))
+		    test_slot_flag(zram, index, ZRAM_SAME) ||
+		    !zram_anno_writeback_allowed(zram, index, false))
 			goto next;
 
 		if (mode & IDLE_WRITEBACK &&
@@ -1941,6 +2132,7 @@ out:
 struct zram_extm_request {
 	u64 max_pages;
 	u32 idle_min;
+	bool mf_only;
 };
 
 /*
@@ -1990,13 +2182,18 @@ static int parse_extm_writeback(const char *buf, size_t len,
 		ret = -EINVAL;
 		goto out;
 	}
-	if (mf_only) {
+	if (mf_only > 1) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (mf_only && !IS_ENABLED(CONFIG_XIAOMI_ANNO_WRITEBACK)) {
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
 
 	request->max_pages = max_pages;
 	request->idle_min = idle_min;
+	request->mf_only = mf_only;
 	ret = 1;
 out:
 	kfree(copy);
@@ -2040,6 +2237,7 @@ static int scan_slots_for_extm(struct zram *zram,
 		    test_slot_flag(zram, index, ZRAM_WB) ||
 		    test_slot_flag(zram, index, ZRAM_SAME) ||
 		    test_slot_flag(zram, index, ZRAM_PP_SLOT) ||
+		    !zram_anno_writeback_allowed(zram, index, request->mf_only) ||
 		    !test_slot_flag(zram, index, ZRAM_IDLE) ||
 		    get_slot_idle_count(zram, index) < request->idle_min)
 			goto next;
@@ -2114,6 +2312,7 @@ static ssize_t writeback_store(struct device *dev,
 		wb_ctl->page_limit = extm.max_pages;
 		wb_ctl->idle_min = extm.idle_min;
 		wb_ctl->extm = true;
+		wb_ctl->mf_only = extm.mf_only;
 		err = scan_slots_for_extm(zram, &extm, pp_ctl);
 		if (err) {
 			ret = err;
@@ -2357,7 +2556,7 @@ static int read_from_bdev(struct zram *zram, struct page *page, u32 index,
 	if (!pinned)
 		return -EIO;
 
-	atomic64_inc(&zram->stats.bd_reads);
+	zram_account_bdev_read(zram, read.blk_idx);
 	if (!parent) {
 		if (WARN_ON_ONCE(!IS_ENABLED(ZRAM_PARTIAL_IO)))
 			ret = -EIO;
@@ -2851,7 +3050,9 @@ static void slot_free(struct zram *zram, u32 index)
 {
 	unsigned long handle;
 
+	zram_prefetch_cache_drop(zram, index);
 	zram_memcg_clear(zram, index);
+	zram_anno_set_class(zram, index, MI_ANNO_NORMAL);
 
 #ifdef CONFIG_ZRAM_TRACK_ENTRY_ACTIME
 	zram->table[index].attr.ac_time = 0;
@@ -3255,6 +3456,7 @@ static int recompress_slot(struct zram *zram, u32 index, struct page *page,
 {
 	struct zcomp_strm *zstrm = NULL;
 	struct mem_cgroup *memcg;
+	u32 anno_class;
 	unsigned long handle_old;
 	unsigned long handle_new;
 	unsigned int comp_len_old;
@@ -3382,9 +3584,11 @@ static int recompress_slot(struct zram *zram, u32 index, struct page *page,
 	zcomp_stream_put(zstrm);
 
 	memcg = zram_memcg_preserve(zram, index);
+	anno_class = zram_anno_class(zram, index);
 	slot_free(zram, index);
 	set_slot_handle(zram, index, handle_new);
 	set_slot_size(zram, index, comp_len_new);
+	zram_anno_set_class(zram, index, anno_class);
 	set_slot_comp_priority(zram, index, prio);
 	zram_memcg_restore(zram, index, memcg, comp_len_old, comp_len_new);
 
@@ -3699,7 +3903,6 @@ static void zram_slot_free_notify(struct block_device *bdev,
 	}
 
 	slot_free(zram, index);
-	zram_prefetch_cache_drop(zram, index);
 	slot_unlock(zram, index);
 }
 
@@ -3929,6 +4132,100 @@ static DEVICE_ATTR_WO(idle);
 static DEVICE_ATTR_RW(comp_algorithm);
 #ifdef CONFIG_ZRAM_WRITEBACK
 static DEVICE_ATTR_RO(idle_stat);
+#ifdef CONFIG_XIAOMI_ANNO_WRITEBACK
+static ssize_t anno_writeback_stat_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+
+	return sysfs_emit(buf, "protected_slots %lld\nfreeze_slots %lld\n",
+		atomic64_read(&zram->stats.anno_protected_slots),
+		atomic64_read(&zram->stats.anno_freeze_slots));
+}
+static DEVICE_ATTR_RO(anno_writeback_stat);
+#endif
+#ifdef CONFIG_XIAOMI_MFZ
+static ssize_t mfz_enable_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(zram->mfz_enable));
+}
+
+static ssize_t mfz_enable_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	unsigned long flags;
+	bool enable;
+
+	if (kstrtobool(buf, &enable))
+		return -EINVAL;
+	guard(rwsem_read)(&zram->init_lock);
+	spin_lock_irqsave(&zram->bdev_lock, flags);
+	WRITE_ONCE(zram->mfz_enable, enable);
+	spin_unlock_irqrestore(&zram->bdev_lock, flags);
+	return len;
+}
+
+static ssize_t mfz_disk_quota_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+
+	guard(rwsem_read)(&zram->init_lock);
+	return sysfs_emit(buf, "%lu\n", READ_ONCE(zram->mfz_disk_quota));
+}
+
+static ssize_t mfz_disk_quota_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	unsigned long val, flags;
+
+	if (kstrtoul(buf, 10, &val))
+		return -EINVAL;
+	guard(rwsem_read)(&zram->init_lock);
+	if (val > zram->nr_pages)
+		return -EINVAL;
+	spin_lock_irqsave(&zram->bdev_lock, flags);
+	WRITE_ONCE(zram->mfz_disk_quota, val);
+	spin_unlock_irqrestore(&zram->bdev_lock, flags);
+	return len;
+}
+
+static ssize_t mfz_compr_data_size_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+
+	guard(rwsem_read)(&zram->init_lock);
+	return sysfs_emit(buf, "%llu\n",
+		(u64)atomic64_read(&zram->stats.mfz_compr_data_size));
+}
+
+static ssize_t mfz_idle_stat_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+	ssize_t len = 0;
+	u32 i;
+
+	guard(rwsem_read)(&zram->init_lock);
+	if (!init_done(zram))
+		return -EINVAL;
+	for (i = 0; i < ZRAM_IDLE_COUNT_MAX; i++)
+		len += sysfs_emit_at(buf, len, "%llu%c",
+			(u64)atomic64_read(&zram->stats.mfz_idle_pages[i]),
+			i + 1 == ZRAM_IDLE_COUNT_MAX ? '\n' : ' ');
+	return len;
+}
+static DEVICE_ATTR_RW(mfz_enable);
+static DEVICE_ATTR_RW(mfz_disk_quota);
+static DEVICE_ATTR_RO(mfz_compr_data_size);
+static DEVICE_ATTR_RO(mfz_idle_stat);
+#endif
 static DEVICE_ATTR_RO(bd_stat);
 static DEVICE_ATTR_RW(backing_dev);
 static DEVICE_ATTR_WO(writeback);
@@ -3957,6 +4254,15 @@ static struct attribute *zram_disk_attrs[] = {
 #endif
 #ifdef CONFIG_ZRAM_WRITEBACK
 	&dev_attr_idle_stat.attr,
+#ifdef CONFIG_XIAOMI_ANNO_WRITEBACK
+	&dev_attr_anno_writeback_stat.attr,
+#endif
+#ifdef CONFIG_XIAOMI_MFZ
+	&dev_attr_mfz_enable.attr,
+	&dev_attr_mfz_disk_quota.attr,
+	&dev_attr_mfz_compr_data_size.attr,
+	&dev_attr_mfz_idle_stat.attr,
+#endif
 	&dev_attr_bd_stat.attr,
 	&dev_attr_backing_dev.attr,
 	&dev_attr_writeback.attr,
@@ -4032,6 +4338,10 @@ static int zram_add(void)
 #endif
 #ifdef CONFIG_ZRAM_WRITEBACK
 	spin_lock_init(&zram->wb_limit_lock);
+	spin_lock_init(&zram->bdev_lock);
+#ifdef CONFIG_XIAOMI_MFZ
+	zram->mfz_enable = true;
+#endif
 	zram->wb_batch_size = 32;
 	zram->compressed_wb = false;
 #endif

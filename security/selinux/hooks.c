@@ -62,6 +62,7 @@
 #include <linux/bitops.h>
 #include <linux/interrupt.h>
 #include <linux/netdevice.h>	/* for network interface checks */
+#include <linux/rtnetlink.h>
 #include <net/netlink.h>
 #include <linux/tcp.h>
 #include <linux/udp.h>
@@ -6148,6 +6149,68 @@ static int nlmsg_sock_has_extended_perms(struct sock *sk, u32 perms, u16 nlmsg_t
 				      perms, driver, AVC_EXT_NLMSG, xperm, &ad);
 }
 
+/*
+ * Venus vendor API 30 predates netlink_xperm. Its netmgrd and IPA
+ * policies explicitly allow the legacy route operations below, while
+ * the Android 17 platform turns on the newer permission model globally.
+ * This opt-in bridge is deliberately limited to the observed message
+ * types and the daemon's own socket. For netmgrd, the generic netdomain
+ * policy grants nlmsg but only read-message xperms; its API 30 vendor
+ * policy separately grants nlmsg_write. Translate that specific legacy
+ * grant for RTM_NEWLINK only. The normal rtnetlink capability checks
+ * still apply. Other message types retain the modern permission model.
+ */
+static bool venus_legacy_rtnl_permission(struct sock *sk, u32 modern_perm,
+					u16 msg_type, u32 *legacy_perm)
+{
+	struct sk_security_struct *sksec = selinux_sock(sk);
+	struct av_decision avd;
+	const char *context;
+	u32 sid = current_sid(), expected_sid;
+
+	if (!IS_ENABLED(CONFIG_SECURITY_SELINUX_VENUS_LEGACY_RTNL) ||
+	    sksec->sclass != SECCLASS_NETLINK_ROUTE_SOCKET ||
+	    modern_perm != NETLINK_ROUTE_SOCKET__NLMSG ||
+	    !uid_eq(current_uid(), KUIDT_INIT(1001)) || sid != sksec->sid)
+		return false;
+
+	switch (msg_type) {
+	case RTM_NEWLINK:
+		context = "u:r:vendor_netmgrd:s0";
+		*legacy_perm = NETLINK_ROUTE_SOCKET__NLMSG_WRITE;
+		break;
+	case RTM_GETLINK:
+	case RTM_GETADDR:
+		context = "u:r:hal_tetheroffload_default:s0";
+		*legacy_perm = NETLINK_ROUTE_SOCKET__NLMSG_READ;
+		break;
+	default:
+		return false;
+	}
+
+	if (security_context_str_to_sid(context, &expected_sid, GFP_ATOMIC) ||
+	    sid != expected_sid)
+		return false;
+
+	/* IPA read queries need the legacy path only without a base grant.
+	 * netmgrd's RTM_NEWLINK is the single explicitly translated write
+	 * request, because a generic modern read grant is also present.
+	 */
+	if (msg_type != RTM_NEWLINK &&
+	    avc_has_perm_noaudit(sid, sksec->sid, sksec->sclass,
+				 modern_perm, AVC_STRICT, &avd) != -EACCES)
+		return false;
+
+	/* Never invent a grant: the old policy must explicitly allow it. */
+	if (avc_has_perm_noaudit(sid, sksec->sid, sksec->sclass,
+				 *legacy_perm, AVC_STRICT, &avd))
+		return false;
+
+	pr_info_ratelimited("SELinux: Venus legacy RTNL permission: %s type=%u\n",
+			    context, msg_type);
+	return true;
+}
+
 static int selinux_netlink_send(struct sock *sk, struct sk_buff *skb)
 {
 	int rc = 0;
@@ -6174,8 +6237,15 @@ static int selinux_netlink_send(struct sock *sk, struct sk_buff *skb)
 		rc = selinux_nlmsg_lookup(sclass, nlh->nlmsg_type, &perm);
 		if (rc == 0) {
 			if (selinux_policycap_netlink_xperm()) {
-				rc = nlmsg_sock_has_extended_perms(
-					sk, perm, nlh->nlmsg_type);
+				u32 legacy_perm;
+
+				if (venus_legacy_rtnl_permission(sk, perm,
+							nlh->nlmsg_type,
+							&legacy_perm))
+					rc = sock_has_perm(sk, legacy_perm);
+				else
+					rc = nlmsg_sock_has_extended_perms(
+						sk, perm, nlh->nlmsg_type);
 			} else {
 				rc = sock_has_perm(sk, perm);
 			}

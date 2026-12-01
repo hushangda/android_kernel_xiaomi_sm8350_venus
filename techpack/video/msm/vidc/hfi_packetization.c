@@ -626,17 +626,20 @@ static int create_pkt_cmd_session_set_property(
 		u32 sid,
 		u32 ptype, void *pdata, u32 size)
 {
-	if (!pkt)
+	/* The caller supplies a VIDC_IFACEQ_VAR_LARGE_PKT_SIZE buffer. */
+	if (!pkt || (size && !pdata))
 		return -EINVAL;
+	if (size > VIDC_IFACEQ_VAR_LARGE_PKT_SIZE - sizeof(*pkt))
+		return -EMSGSIZE;
 
-	pkt->size = sizeof(struct hfi_cmd_session_set_property_packet);
+	/* Preserve the original five-word HFI header on the wire. */
+	pkt->size = sizeof(*pkt) + size;
 	pkt->packet_type = HFI_CMD_SESSION_SET_PROPERTY;
 	pkt->sid = sid;
 	pkt->num_properties = 1;
-	pkt->size += size;
-	pkt->rg_property_data[0] = ptype;
-	if (size && pdata)
-		memcpy(&pkt->rg_property_data[1], pdata, size);
+	pkt->property_type = ptype;
+	if (size)
+		memcpy(pkt->property_data, pdata, size);
 
 	s_vpr_h(pkt->sid, "Setting HAL Property = 0x%x\n", ptype);
 	return 0;

@@ -622,13 +622,15 @@ static int q6lsm_set_params_v2(struct lsm_client *client,
 			       uint32_t set_param_opcode)
 {
 	struct lsm_session_cmd_set_params_v2 *lsm_set_param = NULL;
-	uint32_t pkt_size = 0;
+	size_t pkt_size = sizeof(*lsm_set_param);
 	int ret;
 
-	pkt_size = sizeof(struct lsm_session_cmd_set_params_v2);
-	/* Only include param size in packet size when inband */
-	if (param_data != NULL)
+	/* APR packet size is a 16-bit wire field, even for in-band data. */
+	if (param_data != NULL) {
+		if (param_size > U16_MAX - pkt_size)
+			return -EMSGSIZE;
 		pkt_size += param_size;
+	}
 
 	lsm_set_param = kzalloc(pkt_size, GFP_KERNEL);
 	if (!lsm_set_param)
@@ -661,13 +663,15 @@ static int q6lsm_set_params_v3(struct lsm_client *client,
 			       uint8_t *param_data, uint32_t param_size)
 {
 	struct lsm_session_cmd_set_params_v3 *lsm_set_param = NULL;
-	uint16_t pkt_size = 0;
+	size_t pkt_size = sizeof(*lsm_set_param);
 	int ret = 0;
 
-	pkt_size = sizeof(struct lsm_session_cmd_set_params_v3);
-	/* Only include param size in packet size when inband */
-	if (param_data != NULL)
+	/* APR packet size is a 16-bit wire field, even for in-band data. */
+	if (param_data != NULL) {
+		if (param_size > U16_MAX - pkt_size)
+			return -EMSGSIZE;
 		pkt_size += param_size;
+	}
 
 	lsm_set_param = kzalloc(pkt_size, GFP_KERNEL);
 	if (!lsm_set_param)
@@ -1157,11 +1161,13 @@ static int q6lsm_send_confidence_levels(struct lsm_client *client,
 	int rc = 0;
 
 	if (model_id != 0) {
-		/* No padding is need since the structure is always 4 byte aligend.
-		 * The number "2" below represents the first two u32 variables in
-		 * struct lsm_param_multi_snd_model_conf_levels.
-		 */
-		param_size = (2 + num_keywords) * sizeof(uint32_t);
+		if (num_keywords > MAX_KEYWORDS_SUPPORTED ||
+		    (num_keywords && !client->multi_snd_model_confidence_levels))
+			return -EINVAL;
+
+		/* The flexible array is naturally aligned on the DSP wire. */
+		param_size = struct_size(multi_sm_conf_levels, confidence_levels,
+				 num_keywords);
 		param_info->param_size = param_size;
 		pr_debug("%s: Set Conf Levels PARAM SIZE: %d\n", __func__, param_size);
 
@@ -1174,9 +1180,11 @@ static int q6lsm_send_confidence_levels(struct lsm_client *client,
 		pr_debug("%s: snd_model id: %d, num_keywords: %d\n",
 			 __func__, model_id, num_keywords);
 
-		memcpy(multi_sm_conf_levels->confidence_levels,
-		       client->multi_snd_model_confidence_levels,
-		       sizeof(uint32_t) * num_keywords);
+		if (num_keywords)
+			memcpy(multi_sm_conf_levels->confidence_levels,
+			       client->multi_snd_model_confidence_levels,
+			       flex_array_size(multi_sm_conf_levels,
+					       confidence_levels, num_keywords));
 		for (i = 0; i < num_keywords; i++)
 			pr_debug("%s: Confidence_level[%d] = %d\n", __func__, i,
 				 multi_sm_conf_levels->confidence_levels[i]);
@@ -1189,6 +1197,10 @@ static int q6lsm_send_confidence_levels(struct lsm_client *client,
 			       __func__, rc);
 		kfree(multi_sm_conf_levels);
 	} else {
+		if (num_conf_levels > MAX_NUM_CONFIDENCE ||
+		    (num_conf_levels && !client->confidence_levels))
+			return -EINVAL;
+
 		/* Data must be 4 byte aligned so add any necessary padding. */
 		padd_size = (4 - (num_conf_levels % 4)) - 1;
 		param_size = (sizeof(uint8_t) + num_conf_levels + padd_size) *
@@ -1203,8 +1215,9 @@ static int q6lsm_send_confidence_levels(struct lsm_client *client,
 		conf_levels->num_confidence_levels = num_conf_levels;
 		pr_debug("%s: Num conf_level = %d\n", __func__, num_conf_levels);
 
-		memcpy(conf_levels->confidence_levels, client->confidence_levels,
-		       num_conf_levels);
+		if (num_conf_levels)
+			memcpy(conf_levels->confidence_levels,
+			       client->confidence_levels, num_conf_levels);
 		for (i = 0; i < num_conf_levels; i++)
 			pr_debug("%s: Confidence_level[%d] = %d\n", __func__, i,
 				 conf_levels->confidence_levels[i]);

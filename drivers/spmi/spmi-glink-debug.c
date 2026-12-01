@@ -254,6 +254,9 @@ static int spmi_glink_callback(void *priv, void *data, size_t len)
 	struct spmi_glink_dev *gd = priv;
 	struct pmic_glink_hdr *hdr = data;
 
+	if (len < sizeof(*hdr))
+		return -EINVAL;
+
 	dev_dbg(gd->dev, "owner: %u type: %u opcode: %#x len: %zu\n",
 		hdr->owner, hdr->type, hdr->opcode, len);
 
@@ -272,7 +275,7 @@ static int spmi_glink_callback(void *priv, void *data, size_t len)
 	return 0;
 }
 
-static int spmi_glink_remove(struct platform_device *pdev)
+static void spmi_glink_remove(struct platform_device *pdev)
 {
 	struct spmi_glink_dev *gd = platform_get_drvdata(pdev);
 	int i;
@@ -285,8 +288,6 @@ static int spmi_glink_remove(struct platform_device *pdev)
 	}
 
 	pmic_glink_unregister_client(gd->client);
-
-	return 0;
 }
 
 static int spmi_glink_probe(struct platform_device *pdev)

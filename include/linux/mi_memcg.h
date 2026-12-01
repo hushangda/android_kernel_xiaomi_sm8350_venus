@@ -9,6 +9,12 @@
 struct mem_cgroup;
 struct page;
 
+enum mi_anno_writeback_class {
+	MI_ANNO_NORMAL = 0,
+	MI_ANNO_PROTECTED = 1,
+	MI_ANNO_FREEZE = 2,
+};
+
 struct mi_memcg_stats {
 	u64 compressed_pages;
 	u64 compressed_bytes;
@@ -29,6 +35,10 @@ struct mi_memcg {
 	u32 comp_ratio;
 	u32 wb_ratio;
 	u32 refault_ratio;
+#ifdef CONFIG_XIAOMI_ANNO_WRITEBACK
+	/* Sampled when a swap page enters ZRAM, not a recycled memcg ID. */
+	u32 anno_writeback;
+#endif
 	u64 last_faults;
 	bool online;
 	struct list_head policy_node;
@@ -49,6 +59,9 @@ struct mi_memcg {
 
 struct mi_memcg *mi_memcg_data(struct mem_cgroup *memcg);
 void mi_memcg_init(struct mem_cgroup *memcg);
+#ifdef CONFIG_XIAOMI_ANNO_WRITEBACK
+u32 mi_memcg_anno_class(struct mem_cgroup *memcg);
+#endif
 void mi_memcg_online(struct mem_cgroup *memcg);
 void mi_memcg_offline(struct mem_cgroup *memcg);
 struct mem_cgroup *mi_memcg_get_swap_page(struct page *page);

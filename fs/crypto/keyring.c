@@ -596,12 +596,11 @@ static inline bool fscrypt_valid_key_size(size_t size, u32 add_key_flags)
 static int fscrypt_provisioning_key_preparse(struct key_preparsed_payload *prep)
 {
 	const struct fscrypt_provisioning_key_payload *payload = prep->data;
+	struct fscrypt_provisioning_key_payload *stored;
+	size_t key_size;
+	u32 flags;
 
 	if (prep->datalen < sizeof(*payload))
-		return -EINVAL;
-
-	if (!fscrypt_valid_key_size(prep->datalen - sizeof(*payload),
-				    payload->flags))
 		return -EINVAL;
 
 	if (payload->type != FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR &&
@@ -611,9 +610,31 @@ static int fscrypt_provisioning_key_preparse(struct key_preparsed_payload *prep)
 	if (payload->flags & ~FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED)
 		return -EINVAL;
 
-	prep->payload.data[0] = kmemdup(payload, prep->datalen, GFP_KERNEL);
-	if (!prep->payload.data[0])
+	key_size = prep->datalen - sizeof(*payload);
+	flags = payload->flags;
+
+	/*
+	 * Android's original wrapped-key ABI used a reserved zero field in
+	 * fscrypt-provisioning payloads; the wrapped flag was supplied in
+	 * fscrypt_add_key_arg::__flags instead.  A v2 provisioning blob
+	 * longer than the maximum raw key cannot be a valid raw key.
+	 * Normalize only this unambiguous legacy format to HW_WRAPPED, so
+	 * existing recovery/vold clients can retain their wrapped keys.
+	 * Shorter zero-flag payloads remain raw, and all size and key type
+	 * checks on FS_IOC_ADD_ENCRYPTION_KEY still apply.
+	 */
+	if (!flags && payload->type == FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER &&
+	    key_size > FSCRYPT_MAX_RAW_KEY_SIZE)
+		flags = FSCRYPT_ADD_KEY_FLAG_HW_WRAPPED;
+
+	if (!fscrypt_valid_key_size(key_size, flags))
+		return -EINVAL;
+
+	stored = kmemdup(payload, prep->datalen, GFP_KERNEL);
+	if (!stored)
 		return -ENOMEM;
+	stored->flags = flags;
+	prep->payload.data[0] = stored;
 
 	prep->quotalen = prep->datalen;
 	return 0;

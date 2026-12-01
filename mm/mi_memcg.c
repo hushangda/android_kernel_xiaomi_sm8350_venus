@@ -23,11 +23,23 @@ struct mi_memcg *mi_memcg_data(struct mem_cgroup *memcg)
 	return (void *)memcg + ALIGN(offset, __alignof__(struct mi_memcg));
 }
 
+#ifdef CONFIG_XIAOMI_ANNO_WRITEBACK
+u32 mi_memcg_anno_class(struct mem_cgroup *memcg)
+{
+	return memcg ? READ_ONCE(mi_memcg_data(memcg)->anno_writeback) :
+		       MI_ANNO_NORMAL;
+}
+EXPORT_SYMBOL_GPL(mi_memcg_anno_class);
+#endif
+
 void mi_memcg_init(struct mem_cgroup *memcg)
 {
 	mi_memcg_data(memcg)->owner = memcg;
 	spin_lock_init(&mi_memcg_data(memcg)->lock);
 	mi_memcg_data(memcg)->refault_ratio = 50;
+#ifdef CONFIG_XIAOMI_ANNO_WRITEBACK
+	mi_memcg_data(memcg)->anno_writeback = MI_ANNO_NORMAL;
+#endif
 	INIT_LIST_HEAD(&mi_memcg_data(memcg)->policy_node);
 }
 

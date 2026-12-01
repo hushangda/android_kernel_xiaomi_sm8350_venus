@@ -1466,6 +1466,28 @@ config XIAOMI_MEMCG_RECLAIM
 	  A backing device must be a loop device or a dedicated GPT partition
 	  labelled zramwb; mounted and unlabelled partitions are rejected.
 
+config XIAOMI_ANNO_WRITEBACK
+	bool "Xiaomi anonymous swap writeback classification"
+	depends on XIAOMI_MEMCG_RECLAIM && ZRAM_WRITEBACK
+	default n
+	help
+	  Implement the Xiaomi anno_writeback cgroup controls using the
+	  actual swap page owner and native ZRAM slot lifecycle. Protected
+	  slots are excluded from backing-device writes; freeze slots can
+	  be selected with the ExtM idle COUNT IDLE_MIN 1 syntax. Native
+	  I/O quotas and cancellation remain enforced. This is not the
+	  complete vendor MFZ reserved-capacity or zgroup protocol.
+
+config XIAOMI_MFZ
+	bool "Xiaomi Memory Freeze backing reservation and accounting"
+	depends on XIAOMI_ANNO_WRITEBACK
+	default n
+	help
+	  Reserve backing capacity for freeze-class swap pages. Account real
+	  backing blocks, including BIO and prefetch references, and expose
+	  the MFZ enable, quota, compressed bytes, idle and backing statistics.
+	  The native writeback I/O quota still applies to all classes.
+
 config XIAOMI_MIMD_MEMCG_RECLAIM
 	bool "Xiaomi MIMD per-memcg reclaim"
 	depends on XIAOMI_MEMCG_RECLAIM

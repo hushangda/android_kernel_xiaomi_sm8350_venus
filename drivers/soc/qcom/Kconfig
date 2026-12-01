@@ -962,6 +962,15 @@ config QTI_PMIC_GLINK
 	  charging and gauging.
 	  This enables clients to read and write battery charging parameters.
 
+config QTI_BATTERY_DEBUG
+	tristate "Qualcomm legacy PMIC GLINK battery diagnostics"
+	depends on QTI_PMIC_GLINK && OF
+	default n
+	help
+	  Enable the Lahaina battery diagnostics client for matching device
+	  trees. This is a diagnostic driver, not the charging controller.
+	  Leave disabled unless the device requires this interface.
+
 config QTI_PMIC_PON_LOG
 	tristate "PMIC PON log parser driver"
 	help

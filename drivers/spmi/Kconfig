@@ -53,6 +53,15 @@ config SPMI_MSM_PMIC_ARB_DEBUG
 	  Inc. (QTI) MSM family processors.  This feature is available on chips
 	  with PMIC arbiter version 5 and above.
 
+config SPMI_GLINK_DEBUG
+	tristate "Qualcomm legacy PMIC GLINK SPMI diagnostics"
+	depends on QTI_PMIC_GLINK && SPMI && OF
+	default n
+	help
+	  Enable the Lahaina PMIC diagnostic register transport on matching
+	  device trees. This is an optional diagnostic interface; do not
+	  enable it on devices without the matching firmware support.
+
 config SPMI_MTK_PMIF
 	tristate "Mediatek SPMI Controller (PMIC Arbiter)"
 	depends on ARCH_MEDIATEK || COMPILE_TEST

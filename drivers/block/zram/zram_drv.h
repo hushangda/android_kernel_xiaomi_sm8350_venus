@@ -71,7 +71,13 @@ enum zram_pageflags {
 #ifdef CONFIG_ZRAM_WRITEBACK
 	/* Absolute bit positions; attr.flags is u32 on every architecture. */
 	ZRAM_IDLE_COUNT_SHIFT,
+#ifdef CONFIG_XIAOMI_ANNO_WRITEBACK
+	ZRAM_ANNO_PROTECTED = ZRAM_IDLE_COUNT_SHIFT + ZRAM_IDLE_COUNT_BITS,
+	ZRAM_ANNO_FREEZE,
+	__NR_ZRAM_PAGEFLAGS,
+#else
 	__NR_ZRAM_PAGEFLAGS = ZRAM_IDLE_COUNT_SHIFT + ZRAM_IDLE_COUNT_BITS,
+#endif
 #else
 	__NR_ZRAM_PAGEFLAGS,
 #endif
@@ -130,6 +136,17 @@ struct zram_stats {
 	atomic64_t bd_reads;		/* no. of reads from backing device */
 	atomic64_t bd_writes;		/* no. of writes from backing device */
 	atomic64_t idle_pages[ZRAM_IDLE_COUNT_MAX]; /* mark counts 1..10 */
+#ifdef CONFIG_XIAOMI_ANNO_WRITEBACK
+	atomic64_t anno_protected_slots;
+	atomic64_t anno_freeze_slots;
+#ifdef CONFIG_XIAOMI_MFZ
+	atomic64_t mfz_compr_data_size;
+	atomic64_t mfz_idle_pages[ZRAM_IDLE_COUNT_MAX];
+	atomic64_t mf_bd_count;
+	atomic64_t mf_bd_reads;
+	atomic64_t mf_bd_writes;
+#endif
+#endif
 #endif
 };
 
@@ -185,6 +202,13 @@ struct zram {
 	unsigned long *bitmap;
 	refcount_t *bd_refs;
 	unsigned long nr_pages;
+	/* Serializes allocation, final release and MFZ reservation changes. */
+	spinlock_t bdev_lock;
+#ifdef CONFIG_XIAOMI_MFZ
+	unsigned long *mfz_bitmap;
+	unsigned long mfz_disk_quota;
+	bool mfz_enable;
+#endif
 #endif
 #if IS_ENABLED(CONFIG_ZRAM_ANDROID_IOCTL)
 	struct xarray prefetch_cache;
@@ -230,6 +254,7 @@ struct zram_wb_ctl {
 	u64 pages_submitted;
 	u32 idle_min;
 	bool extm;
+	bool mf_only;
 };
 
 struct zram_wb_ctl *init_wb_ctl(struct zram *zram);

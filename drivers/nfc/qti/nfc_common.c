@@ -364,8 +364,8 @@ void read_cold_reset_rsp(struct nfc_dev *nfc_dev, char *header)
 
 		ret = nfc_dev->nfc_read(nfc_dev, cold_reset_rsp,
 						NCI_HDR_LEN);
-		if (ret <= 0) {
-			pr_err("%s: failure to read cold reset rsp header\n",
+		if (ret != NCI_HDR_LEN) {
+			pr_err("%s: failure to read complete cold reset rsp header\n",
 			       __func__);
 			goto error;
 		}
@@ -386,7 +386,7 @@ void read_cold_reset_rsp(struct nfc_dev *nfc_dev, char *header)
 		ret = -EINVAL;
 		goto error;
 	}
-	if ((NCI_HDR_LEN + cold_reset_rsp[2]) > COLD_RESET_RSP_LEN) {
+	if ((u8)cold_reset_rsp[2] != COLD_RESET_RSP_LEN - NCI_HDR_LEN) {
 		pr_err("%s: - invalid response for cold_reset\n", __func__);
 		ret = -EINVAL;
 		goto error;
@@ -401,8 +401,8 @@ void read_cold_reset_rsp(struct nfc_dev *nfc_dev, char *header)
 			     &cold_reset_rsp[NCI_PAYLOAD_IDX],
 			     cold_reset_rsp[2]);
 
-	if (ret <= 0) {
-		pr_err("%s: failure to read cold reset rsp payload\n",
+	if (ret != (u8)cold_reset_rsp[2]) {
+		pr_err("%s: failure to read complete cold reset rsp payload\n",
 			__func__);
 		goto error;
 	}

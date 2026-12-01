@@ -1869,7 +1869,7 @@ err_create_pkt:
 static int venus_hfi_session_set_property(void *sess,
 					u32 ptype, void *pdata, u32 size)
 {
-	u8 packet[VIDC_IFACEQ_VAR_LARGE_PKT_SIZE];
+	u8 packet[VIDC_IFACEQ_VAR_LARGE_PKT_SIZE] __aligned(sizeof(u32));
 	struct hfi_cmd_session_set_property_packet *pkt =
 		(struct hfi_cmd_session_set_property_packet *) &packet;
 	struct hal_session *session = sess;

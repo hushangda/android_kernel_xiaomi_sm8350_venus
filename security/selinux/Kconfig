@@ -23,6 +23,21 @@ config SECURITY_SELINUX_BOOTPARAM
 
 	  If you are unsure how to answer this question, answer N.
 
+config SECURITY_SELINUX_VENUS_LEGACY_RTNL
+	bool "Venus legacy vendor route netlink policy compatibility"
+	depends on SECURITY_SELINUX && ARM64
+	default n
+	help
+	  Opt in only for a Venus Android 17 system with the vendor API 30
+	  SELinux policy. Preserve the legacy nlmsg_write/read grant for
+	  the three observed route messages required by radio netmgr and IPA.
+	  This includes RTM_NEWLINK for netmgrd, whose older write grant
+	  is not translated by the modern read-only netdomain xperms.
+	  All unrelated messages and domains retain normal SELinux checks.
+
+	  Prefer migrating the vendor policy to nlmsg xperms when possible.
+	  Say N for other devices or policies.
+
 config SECURITY_SELINUX_DEVELOP
 	bool "SELinux Development Support"
 	depends on SECURITY_SELINUX

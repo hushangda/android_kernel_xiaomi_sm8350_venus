@@ -3265,10 +3265,6 @@ retry:
 	cnss_register_coex_service(plat_priv);
 	cnss_register_ims_service(plat_priv);
 
-	ret = cnss_genl_init();
-	if (ret < 0)
-		cnss_pr_err("CNSS genl init failed %d\n", ret);
-
 	cnss_pr_info("Platform driver probed successfully.\n");
 
 	return 0;
@@ -3306,7 +3302,6 @@ static void cnss_remove(struct platform_device *plat_dev)
 {
 	struct cnss_plat_data *plat_priv = platform_get_drvdata(plat_dev);
 
-	cnss_genl_exit();
 	cnss_unregister_ims_service(plat_priv);
 	cnss_unregister_coex_service(plat_priv);
 	cnss_dms_deinit(plat_priv);
@@ -3340,9 +3335,18 @@ static int __init cnss_initialize(void)
 	int ret = 0;
 
 	cnss_debug_init();
-	ret = platform_driver_register(&cnss_platform_driver);
+	/* The daemon resolves this global family before deferred PCI probe.
+	 * Register it once for the driver lifetime, not for each device.
+	 */
+	ret = cnss_genl_init();
 	if (ret)
+		cnss_pr_err("CNSS genl init failed %d\n", ret);
+
+	ret = platform_driver_register(&cnss_platform_driver);
+	if (ret) {
+		cnss_genl_exit();
 		cnss_debug_deinit();
+	}
 
 	return ret;
 }
@@ -3350,6 +3354,7 @@ static int __init cnss_initialize(void)
 static void __exit cnss_exit(void)
 {
 	platform_driver_unregister(&cnss_platform_driver);
+	cnss_genl_exit();
 	cnss_debug_deinit();
 }
 

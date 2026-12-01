@@ -101,6 +101,7 @@ static int zram_group_scan_slots(struct zram *zram, struct mem_cgroup *memcg,
             eligible = eligible &&
                        !test_slot_flag(zram, index, ZRAM_WB) &&
                        !test_slot_flag(zram, index, ZRAM_SAME) &&
+                       zram_anno_writeback_allowed(zram, index, false) &&
                        test_slot_flag(zram, index, ZRAM_IDLE);
             if (!eligible) {
                 slot_unlock(zram, index);

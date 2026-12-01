@@ -39,10 +39,11 @@ such as mi_ext is not swap backing. An ordinary loop backing file remains
 owned by userspace for the entire lifetime of the initialized ZRAM device;
 reset/removal must precede detaching the loop or deleting its file.
 
-No raw userdata extent mapping, XRing control-device ioctl, MFZ capability
-or MFZ quota interface is advertised. The target PerfInit's misleading
-writeback_quota diagnostic actually refers to mfz_disk_quota. Adding a fake
-mfz_enable node would change framework capability detection.
+No raw userdata extent mapping or XRing control-device ioctl is advertised.
+When CONFIG_XIAOMI_MFZ is enabled, the real MFZ capability and capacity
+reservation interface described below are available. The target PerfInit's
+writeback_quota diagnostic refers to mfz_disk_quota, not the native flash-write
+quota. The two quotas remain independent.
 
 Readback ownership and progress
 ------------------------------
@@ -95,8 +96,11 @@ The supported extended syntax is::
     idle COUNT IDLE_MIN 0
 
 With positional arguments IDLE_MIN defaults to 1 and accepts 0..10. COUNT=0
-performs no I/O. The optional final value must be zero: nonzero MFZ-only
-selection returns EOPNOTSUPP because MFZ classification is not implemented.
+performs no I/O. The optional final value accepts 0, or 1 with CONFIG_XIAOMI_ANNO_WRITEBACK.
+Value 1 selects only slots tagged as freeze-group pages when they entered
+ZRAM. Without that option it returns EOPNOTSUPP. Values above 1 return
+EINVAL. Native flash-write quota, backing capacity and cancellation apply
+to every class.
 Negative values, overflow, unknown or extra tokens, embedded NUL and mixed
 positional/key-value syntax are rejected before any selection or I/O.
 
@@ -135,6 +139,58 @@ between operations, not as a forced cancellation of outstanding device I/O.
 swapin restores backing data into ZRAM rather than directly into a process.
 Policy parameters, accounting and queueing behavior are implemented in
 mm/mi_memcg_policy.c and drivers/block/zram/zram_group_io.c.
+
+Anonymous writeback classification
+----------------------------------
+
+CONFIG_XIAOMI_ANNO_WRITEBACK exposes memory.anno_writeback_control (0 normal,
+1 protected, 2 freeze), and the legacy nonzero-write aliases
+memory.anno_writeback_protected and memory.anno_writeback_enable. Root writes
+are rejected, and the control value can be reset to 0. Legacy zero writes
+are no-ops. This follows the class ABI described by the 0047/0048 patches in
+OneFeiFan/gki-kernel-5.10-xiaomi-pad6max commit
+7737c7f646063a874016b6fc04828d89befff904, which reference Xiaomi bixi-v-oss.
+
+The class is sampled from the real swap-cache folio owner when a slot is
+written, even if optional memcg ownership accounting is disabled. It remains
+attached to that slot through recompression, backing writeback and prefetch,
+and is cleared when the slot is freed. Changing a cgroup policy affects new
+slots, not already-swapped pages. All native and group writeback scanners
+and the final submission path reject protected slots, including cache reuse.
+The new read-only ZRAM anno_writeback_stat exposes live counts of tagged
+protected/freeze slots; it is not an MFZ capability probe.
+
+MFZ backing reservation and statistics
+--------------------------------------
+
+CONFIG_XIAOMI_MFZ implements the core MFZ ABI over the native 6.18 block
+reference lifecycle. mfz_enable defaults to one and enables the capacity
+reservation; mfz_disk_quota is the number of logical backing pages reserved
+for freeze-class data. A quota greater than backing capacity is rejected.
+Ordinary allocations may use at most capacity minus quota pages. Freeze
+allocations may use the remaining free space, including the reserve. A quota
+change does not evict already allocated blocks. The native flash-write quota
+and explicit request limits still apply to all classes. Disabling MFZ
+reservation does not disable the separate anno_writeback protection policy.
+
+The backing allocation lock serializes the physical allocation bitmap,
+class bitmap, last-reference release and reservation changes. The class
+remains valid through in-flight BIOs and cached backing references. Fresh
+slot writes and recompression invalidate old cached backing representations.
+The resident-byte and ten idle-bucket counters track actual freeze-class
+slots. bd_stat retains its original first three 4-KiB-unit columns and
+appends freeze-class allocated blocks, backing reads and successful writes.
+The fourth column includes held physical references rather than only logical
+slots. mfz_compr_data_size reports resident bytes, and mfz_idle_stat reports
+ten mark-count buckets. Reset clears reservation and all backing statistics;
+the enable setting is retained on the same device.
+
+An ordinary loop backing device is still required. Isolated on-device
+writeback tests exercised a 32-page ordinary cap, reserved freeze allocation,
+reservation disable, protection, read/write accounting, byte checksums and
+cleanup. Automatic ROM quota configuration and long-running MFZ/ExtM service
+behavior require separate end-to-end validation. This is not full parity with
+Xiaomi's proprietary firmware, XRing zgroup, or extent-mapping features.
 
 Evidence and limits
 -------------------

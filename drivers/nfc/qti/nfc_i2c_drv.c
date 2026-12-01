@@ -71,7 +71,7 @@ int i2c_read(struct nfc_dev *dev, char *buf, size_t count)
 {
 	int ret;
 	uint16_t i = 0;
-	uint16_t disp_len = GET_IPCLOG_MAX_PKT_LEN(count);
+	uint16_t disp_len;
 
 	pr_debug("%s : reading %zu bytes.\n", __func__, count);
 	/* Read data */
@@ -86,9 +86,11 @@ int i2c_read(struct nfc_dev *dev, char *buf, size_t count)
 	if (ret > count) {
 		pr_err("%s: received too many bytes from i2c (%d)\n",
 		       __func__, ret);
-		ret = -EIO;
+		return -EIO;
 	}
 
+	/* A short I2C read contains only ret valid bytes. */
+	disp_len = GET_IPCLOG_MAX_PKT_LEN(ret);
 	for (i = 0; i < disp_len; i++)
 		NFCLOG_IPC(dev, false, " %02x", buf[i]);
 
@@ -121,8 +123,14 @@ int i2c_write(struct nfc_dev *dev, const char *buf, size_t count,
 			pr_warn("%s: write failed, Maybe in Standby Mode - Retry(%d)\n",
 				__func__, retry_cnt);
 			usleep_range(1000, 1100);
-		} else if (ret == count)
+		} else if (ret == count) {
 			break;
+		} else {
+			/* Do not retransmit a partly delivered NCI command. */
+			pr_err_ratelimited("%s: short I2C write %d/%zu\n",
+				__func__, ret, count);
+			return -EIO;
+		}
 	}
 	return ret;
 }
@@ -133,10 +141,13 @@ static ssize_t nfc_i2c_dev_read(struct file *filp, char __user *buf,
 	int ret;
 	char *tmp = NULL;
 	struct nfc_dev *nfc_dev = filp->private_data;
-	struct i2c_dev *i2c_dev = &nfc_dev->i2c_dev;
+	struct i2c_dev *i2c_dev;
 
 	if (!nfc_dev)
 		return -ENODEV;
+	i2c_dev = &nfc_dev->i2c_dev;
+	if (!count)
+		return 0;
 
 	if (count > nfc_dev->kbuflen)
 		count = nfc_dev->kbuflen;
@@ -209,7 +220,7 @@ static ssize_t nfc_i2c_dev_read(struct file *filp, char __user *buf,
 	 * NFC HAL process shouldn't receive this data as
 	 * command was sent by SPI driver
 	 */
-	if (nfc_dev->cold_reset.rsp_pending
+	if (ret >= NCI_HDR_LEN && nfc_dev->cold_reset.rsp_pending
 		&& (tmp[0] == COLD_RESET_RSP_GID)
 		&& (tmp[1] == COLD_RESET_OID)) {
 		read_cold_reset_rsp(nfc_dev, tmp);
