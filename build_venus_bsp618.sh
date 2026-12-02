@@ -2,17 +2,70 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")" && pwd)
-out=${OUT_DIR:-"${root}-out"}
+# The ROM-compatible profile is the default output. Keep experimental builds
+# separate by setting OUT_DIR explicitly.
+out=${OUT_DIR:-"${root}-rom-compat-out"}
 mode=${SUKISU_LKM_MODE:-official}
 case "$mode" in
     official|local) ;;
     *) echo "SUKISU_LKM_MODE must be official or local" >&2; exit 1 ;;
 esac
-mkdir -p "$out"
-out=$(cd "$out" && pwd)
+
+# Reuse the toolchain that produced the verified Venus Android 17 kernel:
+# NDK r29 / Clang 21. Honor explicit paths first, then discover local SDKs.
+if [[ -z ${TOOLCHAIN_BIN:-} ]]; then
+    ndk_candidates=()
+    [[ -z ${ANDROID_NDK_BIN:-} ]] || ndk_candidates+=("$ANDROID_NDK_BIN")
+    for sdk_root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}"; do
+        [[ -n "$sdk_root" ]] || continue
+        ndk_candidates+=("$sdk_root/ndk/29.0.14206865/toolchains/llvm/prebuilt/linux-x86_64/bin")
+    done
+    for ndk_root in "${ANDROID_NDK_HOME:-}" "$HOME/Android/Sdk/ndk/29.0.14206865" \
+                    "$HOME/android_kernel_xiaomi_sm8350_venus/Sdk/ndk/29.0.14206865"; do
+        [[ -n "$ndk_root" ]] || continue
+        ndk_candidates+=("$ndk_root/toolchains/llvm/prebuilt/linux-x86_64/bin" "$ndk_root/bin" "$ndk_root")
+    done
+    for candidate in "${ndk_candidates[@]}"; do
+        if [[ -x "$candidate/clang" && -x "$candidate/ld.lld" ]]; then
+            TOOLCHAIN_BIN=$candidate
+            break
+        fi
+    done
+fi
 if [[ -n ${TOOLCHAIN_BIN:-} ]]; then
     export PATH="$TOOLCHAIN_BIN:$PATH"
 fi
+# Kconfig records the Rust toolchain version when it is available.
+[[ ! -d "$HOME/.cargo/bin" ]] || export PATH="$HOME/.cargo/bin:$PATH"
+if ! command -v clang >/dev/null 2>&1; then
+    echo "clang not found; install Android NDK r29 or set TOOLCHAIN_BIN" >&2
+    exit 1
+fi
+clang_version=$(clang --version 2>&1 | head -1)
+if [[ "$clang_version" != *"clang version 21.0.0"* ]]; then
+    echo "Expected the verified Android NDK Clang 21.0.0, found: $clang_version" >&2
+    echo "Set TOOLCHAIN_BIN to NDK r29's toolchains/llvm/prebuilt/linux-x86_64/bin" >&2
+    exit 1
+fi
+
+# Official SukiSU ABI validation requires pahole >= 1.27. Prefer the pinned
+# local v1.30 build and load its private shared libraries automatically.
+if [[ -z ${PAHOLE:-} ]]; then
+    bundled_pahole="$root/../venus-6.18.65-toolchains/pahole-v1.30/bin/pahole"
+    [[ ! -x "$bundled_pahole" ]] || PAHOLE=$bundled_pahole
+fi
+if [[ -n ${PAHOLE:-} ]]; then
+    pahole_path=$(command -v "$PAHOLE" 2>/dev/null || true)
+    if [[ "$pahole_path" == */bin/pahole ]]; then
+        pahole_root=${pahole_path%/bin/pahole}
+        if [[ -d "$pahole_root/lib" ]]; then
+            export LD_LIBRARY_PATH="$pahole_root/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        fi
+    fi
+fi
+
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
 args=(-C "$root" O="$out" ARCH=arm64 LLVM=1 LLVM_IAS=1)
 jobs=${JOBS:-$(nproc)}
 version=$(make -s --no-print-directory "${args[@]}" kernelversion)
@@ -56,6 +109,8 @@ if [[ $mode == official ]]; then
         exit 1
     fi
     export PAHOLE="$pahole_cmd"
+    echo "Clang: $(command -v clang) ($clang_version)"
+    echo "pahole: $pahole_cmd (v${pahole_version:0:1}.${pahole_version:1})"
     args+=(PAHOLE="$pahole_cmd")
     official_module=${SUKISU_OFFICIAL_KO:-"$default_official_module"}
     official_sha=$(python3 - "$profile" "$official_module" <<'PY'
@@ -82,6 +137,35 @@ else
     make "${args[@]}" venus_bsp618_defconfig
 fi
 
+check_venus_profile_config() {
+    python3 - "$out/.config" <<'PYCONFIG'
+import pathlib, sys
+values = {}
+for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+    if line.startswith('CONFIG_') and '=' in line:
+        key, value = line.split('=', 1)
+        values[key] = value
+    elif line.startswith('# CONFIG_') and line.endswith(' is not set'):
+        values[line[2:-11]] = 'n'
+expected = {
+    'CONFIG_LOCALVERSION': '"-venus-bsp618"',
+    'CONFIG_LOCALVERSION_AUTO': 'y',
+    'CONFIG_MODULES': 'y',
+    'CONFIG_KSU': 'm',
+    'CONFIG_XIAOMI_METIS_PERSIST_VIP': 'y',
+    'CONFIG_XIAOMI_MINET': 'y',
+    'CONFIG_VENUS_POWERINSIGHT_GPU': 'y',
+    'CONFIG_VENUS_POWERINSIGHT_MODEM': 'y',
+}
+bad = {key: (want, values.get(key, 'n')) for key, want in expected.items()
+       if values.get(key, 'n') != want}
+if bad:
+    raise SystemExit('Not the verified Venus ROM-compatible config: ' + repr(bad))
+print('Venus ROM profile config: PASS')
+PYCONFIG
+}
+check_venus_profile_config
+
 if [[ $mode == official ]]; then
     fragment="$root/arch/arm64/configs/venus_sukisu_official.config"
     if ! "$root/scripts/kconfig/merge_config.sh" -m -O "$out" \
@@ -90,6 +174,7 @@ if [[ $mode == official ]]; then
         exit 1
     fi
     make "${args[@]}" olddefconfig
+    check_venus_profile_config
     python3 - "$fragment" "$out/.config" <<'PY'
 import pathlib, sys
 def values(path):

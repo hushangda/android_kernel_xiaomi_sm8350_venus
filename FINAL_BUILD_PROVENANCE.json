@@ -1,27 +1,78 @@
 {
-  "device": "Xiaomi Mi 11 venus / SM8350",
-  "source_version": "6.18.65",
-  "source_worktree": "/home/abc/.codex/worktrees/venus-6-18-65/android_kernel_xiaomi_sm8350_venus-6.1-bsp-first",
-  "source_branch": "codex/venus-6.18.65",
-  "source_commit": "3d3248045d37bc2f982140906716924aa0970774",
-  "kernel_su_submodule_commit": "b34a3c98b027c21e1e12aee21122b9115657296e",
-  "verified_Image_gz_sha256": "96e58a97486c4422d5e7f280b97e3e1bad50bab1ecc4e8b7e638b8be2032becf",
-  "verified_boot_img_sha256": "90ab8cdfaffb49280f18f8bd21d2e5ad47e63917b776b9425cf9e5d5e8242683",
-  "verified_runtime_build": "6.18.21-android17-5-g805aa6adea19-abogki576585092-4k",
-  "verified_source_kernelversion": "6.18.65",
-  "verified_memlat_pmu_policy": "allow kernel kernel perf_event cpu (separate KSU module)",
-  "verified_gpu_smmu_policy": "synchronous KGSL transaction-scoped power references",
-  "source_files_sha256": {
-    "drivers/devfreq/arm-memlat-mon.c": "9ca127f66473424944d4e7da0a2bc8e59ec6008f349086b06e20c9b98c97d83a",
-    "drivers/devfreq/governor_memlat.c": "ffad25e5dfd56aeb3820c4cc905a646f5e28848df57c726682be20bce618ce1a",
-    "drivers/devfreq/governor_memlat.h": "4a20ecec8ed3d6297e5cda4966efb06ddfb0191a833f6504972188b46513f729",
-    "drivers/iommu/arm-smmu.c": "dc62b8c99deca20ccc9c8fb7368236b7047e9a633748bbfe6f6e1cb25fd08a70",
-    "drivers/iommu/arm-smmu.h": "bd011346a1c7f4d3adaaf165fdf0b548672c3662334bf224885dec4249a0859d",
-    "drivers/gpu/msm/kgsl_iommu.c": "c329a7598342ecdac130f7c75a67c24ee06f0775160afdab3dc50163056c8aa9",
-    "include/linux/adreno-smmu-priv.h": "a2186a8e4eed7ffa08e1521d102723add8203696fbe5b98f8684188fce6d7049"
+  "schema_version": 2,
+  "device": "Xiaomi Mi 11 venus / Qualcomm SM8350",
+  "observed_at": "2026-12-03T06:04:00+08:00",
+  "runtime_observation": {
+    "kernel_release": "6.18.21-android17-5-g805aa6adea19-abogki576585092-4k",
+    "kernel_banner": "Linux version 6.18.21-android17-5-g805aa6adea19-abogki576585092-4k (kleaf@build-host) (Android (15323222, +pgo, +bolt, +lto, +mlgo, based on r584948c) clang version 22.0.1 (https://android.googlesource.com/toolchain/llvm-project 2d65e4108033380e6fe8e08b1f1826cd2bfb0c99), LLD 22.0.1 (/mnt/disks/build-disk/src/googleplex-android/llvm-r584948-release/out/llvm-project/llvm 2d65e4108033380e6fe8e08b1f1826cd2bfb0c99)) #1 SMP PREEMPT Wed Sep 23 09:23:45 UTC 2026",
+    "android": "17",
+    "rom_fingerprint": "Xiaomi/venus/venus:17/CP2A.260605.016/OS4.0.7.0.XPACNXM:user/release-keys",
+    "vendor_fingerprint": "Xiaomi/venus/venus:13/RKQ1.211001.001/OS2.0.2.0.UKBCNXM:user/release-keys",
+    "slot": "_a",
+    "boot_partition": "boot_a",
+    "boot_partition_sha256": "cdad8f93e7c301b446fb7d0f062aabb8beebb2dcd3d02afb066c3234519ca18d",
+    "boot_kernel_payload_sha256": "be77cacaea831b77dbb6ee6be180e61f5483dd9f8f3a19603bc8d16c96bb504f",
+    "running_config_sha256": "b0ec39bc111dea031b66c20ae2981956d57357ba374e10f5641c5159722150ba",
+    "running_config_gzip_sha256": "1cc735d0a6ddb5d330e554c3b927f65f188de2d5f8bf2da79a67b3ca13a8d18f",
+    "config_features": {
+      "CONFIG_XIAOMI_METIS_PERSIST_VIP": "y",
+      "CONFIG_XIAOMI_MINET": "y",
+      "CONFIG_VENUS_POWERINSIGHT_GPU": "y",
+      "CONFIG_VENUS_POWERINSIGHT_MODEM": "y",
+      "CONFIG_KSU": "m"
+    }
   },
-  "build_config_sha256": "9bee8124ac7533157ab58b912ea9524b73492766703a94328ab093fbc602f13e",
-  "build_identity_profile_sha256": "f33189df4fc4d96f639f1c2849baa922bbe3e8abe911094ca20bc65f436c237f",
-  "official_sukisu_abi_profile_sha256": "d419b7714b963f0a4f48179181f5702dd78cc622c559b625c6494903008fa845",
-  "boot_manifest": "/home/abc/sm8350-ack-port/venus-6.18.65/device-test/cpu-gpu-fix-20261130/memlat-fallback/manifest.json"
+  "canonical_source": {
+    "path": "/home/abc/WORK/android_kernel_xiaomi_sm8350_venus-6.18.65",
+    "repository": "hushangda/android_kernel_xiaomi_sm8350_venus-6.18.65",
+    "remote": "https://github.com/hushangda/android_kernel_xiaomi_sm8350_venus-6.18.65.git",
+    "branch": "venus-6.18.65",
+    "base_commit": "3a750be8a81a4c3809d6e23e3d7809ffaf09108f",
+    "source_kernelversion": "6.18.65"
+  },
+  "historical_exact_device_build": {
+    "output_dir": "/home/abc/WORK/venus-node-repair/round2/kernel-out",
+    "image_gz": "/home/abc/WORK/venus-node-repair/round2/kernel-out/arch/arm64/boot/Image.gz",
+    "image_gz_sha256": "be77cacaea831b77dbb6ee6be180e61f5483dd9f8f3a19603bc8d16c96bb504f",
+    "config_sha256": "b0ec39bc111dea031b66c20ae2981956d57357ba374e10f5641c5159722150ba",
+    "build_log": "/home/abc/WORK/venus-node-repair/round2/kernel-out/build-release.log",
+    "source_root": "/home/abc/WORK/android_kernel_xiaomi_sm8350_venus-6.18.65",
+    "git_base_at_build": "e83ecd32a4de953c30d3a6c658df8c2b052595c9",
+    "note": "The embedded Kbuild paths and build log identify the canonical source root. The payload matches boot_a exactly. That build used a dirty worktree rooted at e83ecd32; subsequent changes were committed in 3a750be8, including later battery/UFS changes, so the historical image is not the latest source build."
+  },
+  "default_build": {
+    "command": "./build_venus_bsp618.sh",
+    "output_dir": "/home/abc/WORK/android_kernel_xiaomi_sm8350_venus-6.18.65-rom-compat-out",
+    "image_gz": "/home/abc/WORK/android_kernel_xiaomi_sm8350_venus-6.18.65-rom-compat-out/arch/arm64/boot/Image.gz",
+    "image_gz_size_bytes": 31036962,
+    "image_gz_sha256": "ee406bc3b4151ae916ffee4a60056dc0dfe64bc24e6e2f1bc3f0f6735dcdbcb5",
+    "config_sha256": "b0ec39bc111dea031b66c20ae2981956d57357ba374e10f5641c5159722150ba",
+    "kernel_release": "6.18.21-android17-5-g805aa6adea19-abogki576585092-4k",
+    "source_kernelversion": "6.18.65",
+    "toolchain": {
+      "ndk": "29.0.14206865",
+      "clang": "21.0.0",
+      "linker": "LLD 21.0.0",
+      "rustc": "1.99.1",
+      "pahole": "1.30",
+      "compiler_display_identity": "Clang 22.0.1 (ROM compatibility profile)"
+    },
+    "sukisu": {
+      "mode": "official",
+      "variant": "manager",
+      "module_sha256": "e92f5a00724cece49b859687c0148c328d630734b0522f8be2174bb0453c4f3e",
+      "verification": "PASS"
+    },
+    "kernel_identity_verification": true,
+    "kernel_identity_report": "/home/abc/WORK/android_kernel_xiaomi_sm8350_venus-6.18.65-rom-compat-out/venus-build-identity-verification.json",
+    "sukisu_verification_report": "/home/abc/WORK/android_kernel_xiaomi_sm8350_venus-6.18.65-rom-compat-out/sukisu-official-verification.json",
+    "config_features": {
+      "CONFIG_XIAOMI_METIS_PERSIST_VIP": "y",
+      "CONFIG_XIAOMI_MINET": "y",
+      "CONFIG_VENUS_POWERINSIGHT_GPU": "y",
+      "CONFIG_VENUS_POWERINSIGHT_MODEM": "y",
+      "CONFIG_KSU": "m"
+    },
+    "device_flash_performed": false
+  }
 }
