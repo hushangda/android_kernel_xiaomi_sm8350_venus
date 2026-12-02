@@ -66,6 +66,14 @@ fi
 
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
+# Keep the active output directory self-describing; never leave an old success
+# summary beside a failed or interrupted build.
+rm -f "$out/build-final.log"
+build_log="$out/build.log"
+exec > >(tee "$build_log") 2>&1
+echo "Build started: $(date --iso-8601=seconds)"
+echo "Source root: $root"
+echo "Output directory: $out"
 args=(-C "$root" O="$out" ARCH=arm64 LLVM=1 LLVM_IAS=1)
 jobs=${JOBS:-$(nproc)}
 version=$(make -s --no-print-directory "${args[@]}" kernelversion)
@@ -86,6 +94,7 @@ if [[ $identity_profile != none ]]; then
     echo "Actual source version: $version"
 fi
 
+sukisu_result="not run"
 if [[ $mode == official ]]; then
     official_variant=${SUKISU_OFFICIAL_VARIANT:-manager}
     case "$official_variant" in
@@ -228,6 +237,7 @@ PY
     printf '%s  %s\n' "$official_sha" "$out/kernelsu.ko" | sha256sum --check --status
     echo "Original official $official_variant KO (early ksuinit loading required):"
     sha256sum "$out/kernelsu.ko"
+    sukisu_result="PASS"
 elif grep -qx 'CONFIG_KSU=m' "$out/.config"; then
     # Optional locally compiled LKM; private-symbol MODPOST is scoped to KSU.
     make "${args[@]}" CONFIG_KSU=n KBUILD_MODPOST_WARN= -j"$jobs" Image.gz modules
@@ -241,11 +251,40 @@ elif grep -qx 'CONFIG_KSU=m' "$out/.config"; then
     fi
     install -m 0644 "$out/drivers/kernelsu/kernelsu.ko" "$out/kernelsu.ko"
     sha256sum "$out/kernelsu.ko"
+    sukisu_result="PASS"
 else
     make "${args[@]}" KBUILD_MODPOST_WARN= -j"$jobs" Image.gz modules
 fi
+identity_result="SKIPPED"
 if [[ $identity_profile != none ]]; then
     python3 -B "$root/scripts/venus_kernel_identity.py" \
         --profile "$identity_profile" --verify-out "$out"
+    identity_result="PASS"
 fi
-sha256sum "$out/arch/arm64/boot/Image.gz"
+image_sha=$(sha256sum "$out/arch/arm64/boot/Image.gz" | awk '{print $1}')
+config_sha=$(sha256sum "$out/.config" | awk '{print $1}')
+source_branch=$(git -C "$root" branch --show-current 2>/dev/null || echo unknown)
+source_commit=$(git -C "$root" rev-parse HEAD 2>/dev/null || echo unknown)
+if [[ -z $(git -C "$root" status --porcelain 2>/dev/null) ]]; then
+    source_state=clean
+else
+    source_state=dirty
+fi
+{
+    echo "Build completed: $(date --iso-8601=seconds)"
+    echo "Source root: $root"
+    echo "Source branch: $source_branch"
+    echo "Source commit: $source_commit"
+    echo "Source worktree: $source_state"
+    echo "Source kernelversion: $version"
+    echo "Runtime kernel release: $(cat "$out/include/config/kernel.release")"
+    echo "Clang: $(command -v clang) ($clang_version)"
+    echo "pahole: ${PAHOLE:-not used}"
+    echo "SukiSU mode: $mode"
+    echo "SukiSU verification: $sukisu_result"
+    echo "Kernel identity verification: $identity_result"
+    echo "Config SHA-256: $config_sha"
+    echo "Image.gz: $out/arch/arm64/boot/Image.gz"
+    echo "Image.gz SHA-256: $image_sha"
+    echo "modules.order entries: $(wc -l < "$out/modules.order")"
+} | tee "$out/build-final.log"
