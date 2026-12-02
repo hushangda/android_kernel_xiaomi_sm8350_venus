@@ -9,6 +9,7 @@
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/dma-buf.h>
+#include <linux/fdtable.h>
 #include <linux/iosys-map.h>
 #include <linux/version.h>
 #include <linux/debugfs.h>
@@ -496,8 +497,12 @@ static int cam_mem_util_ion_alloc(struct cam_mem_mgr_alloc_cmd *cmd,
 	temp_dmabuf = dma_buf_get(*fd);
 	if (IS_ERR_OR_NULL(temp_dmabuf)) {
 		CAM_ERR(CAM_MEM, "dma_buf_get failed, *fd=%d", *fd);
-		rc = -EINVAL;
-		goto put_buf;
+		rc = IS_ERR(temp_dmabuf) ? PTR_ERR(temp_dmabuf) : -EINVAL;
+		/* dma_buf_fd consumed the allocation reference. */
+		close_fd(*fd);
+		*fd = -1;
+		*dmabuf = NULL;
+		return rc;
 	}
 
 	return rc;
@@ -626,7 +631,7 @@ multi_map_fail:
 		for (--i; i >= 0; i--)
 			cam_smmu_unmap_user_iova(mmu_hdls[i],
 				fd,
-				CAM_SMMU_REGION_IO);
+				region);
 	return rc;
 
 }
@@ -641,6 +646,9 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
 	size_t len;
 	uintptr_t kvaddr = 0;
 	size_t klen;
+	int i;
+	bool hw_mapped = false;
+	enum cam_smmu_region_id region = CAM_SMMU_REGION_IO;
 
 	if (!atomic_read(&cam_mem_mgr_state)) {
 		CAM_ERR(CAM_MEM, "failed. mem_mgr not initialized");
@@ -682,7 +690,6 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
 		(cmd->flags & CAM_MEM_FLAG_HW_SHARED_ACCESS) ||
 		(cmd->flags & CAM_MEM_FLAG_PROTECTED_MODE)) {
 
-		enum cam_smmu_region_id region;
 
 		if (cmd->flags & CAM_MEM_FLAG_HW_READ_WRITE)
 			region = CAM_SMMU_REGION_IO;
@@ -716,6 +723,7 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
 			}
 			goto map_hw_fail;
 		}
+		hw_mapped = true;
 	}
 
 	mutex_lock(&tbl.bufq[idx].q_lock);
@@ -762,9 +770,19 @@ int cam_mem_mgr_alloc_and_map(struct cam_mem_mgr_alloc_cmd *cmd)
 
 map_kernel_fail:
 	mutex_unlock(&tbl.bufq[idx].q_lock);
+	if (hw_mapped) {
+		for (i = cmd->num_hdl - 1; i >= 0; i--) {
+			if (cmd->flags & CAM_MEM_FLAG_PROTECTED_MODE)
+				cam_smmu_unmap_stage2_iova(cmd->mmu_hdls[i], fd);
+			else
+				cam_smmu_unmap_user_iova(cmd->mmu_hdls[i], fd, region);
+		}
+	}
 map_hw_fail:
 	cam_mem_put_slot(idx);
 slot_fail:
+	/* The fd was not returned to CSL, so close it as well as our ref. */
+	close_fd(fd);
 	dma_buf_put(dmabuf);
 	return rc;
 }

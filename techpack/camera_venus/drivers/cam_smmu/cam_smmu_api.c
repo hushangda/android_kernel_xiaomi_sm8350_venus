@@ -1843,6 +1843,24 @@ int cam_smmu_get_region_info(int32_t smmu_hdl,
 }
 EXPORT_SYMBOL(cam_smmu_get_region_info);
 
+/*
+ * ION exports a page-rounded dma_buf even when CSL requested a byte-sized
+ * command buffer. Reserve/map/unmap the same real backing length. Accept
+ * only the final page padding; never widen a request to an unrelated larger
+ * allocation or relax the scatterlist bounds.
+ */
+static int cam_smmu_shared_map_len(size_t requested, size_t backing,
+				 size_t *map_len)
+{
+	if (!requested || !backing || !PAGE_ALIGNED(backing))
+		return -EINVAL;
+	if (requested > backing || backing - requested >= PAGE_SIZE)
+		return -ERANGE;
+
+	*map_len = backing;
+	return 0;
+}
+
 static int cam_smmu_map_table(struct iommu_domain *domain, dma_addr_t iova,
 		struct sg_table *table, size_t len, int prot)
 {
@@ -1851,15 +1869,21 @@ static int cam_smmu_map_table(struct iommu_domain *domain, dma_addr_t iova,
 	ssize_t mapped;
 	unsigned int i;
 
-	if (!len)
+	if (!len || !table || !table->sgl || !table->orig_nents)
 		return -EINVAL;
 	for_each_sgtable_sg(table, sg, i) {
-		if (sg->length > remaining)
+		if (!sg->length || sg->length > remaining) {
+			pr_err_ratelimited("cam_smmu: invalid SG length: total=%zu remaining=%zu entry=%u len=%u\n",
+					   len, remaining, i, sg->length);
 			return -ERANGE;
+		}
 		remaining -= sg->length;
 	}
-	if (remaining)
+	if (remaining) {
+		pr_err_ratelimited("cam_smmu: incomplete SG: total=%zu remaining=%zu\n",
+				   len, remaining);
 		return -EINVAL;
+	}
 	mapped = iommu_map_sg(domain, iova, table->sgl, table->orig_nents, prot, GFP_KERNEL);
 	if (mapped < 0)
 		return mapped;
@@ -2057,6 +2081,18 @@ static int cam_smmu_map_buffer_validate(struct dma_buf *buf,
 	}
 
 	if (region_id == CAM_SMMU_REGION_SHARED) {
+		size_t requested = *len_ptr;
+
+		rc = cam_smmu_shared_map_len(requested, buf->size, len_ptr);
+		if (rc) {
+			pr_err_ratelimited("cam_smmu: shared length rejected: request=%zu backing=%zu rc=%d\n",
+					   requested, buf->size, rc);
+			goto err_detach;
+		}
+		if (requested != *len_ptr)
+			pr_info_ratelimited("cam_smmu: shared length aligned: request=%zu backing=%zu\n",
+					    requested, *len_ptr);
+
 		table = dma_buf_map_attachment_unlocked(attach, dma_dir);
 		if (IS_ERR_OR_NULL(table)) {
 			rc = PTR_ERR(table);
