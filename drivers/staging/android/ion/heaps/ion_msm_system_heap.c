@@ -26,6 +26,10 @@
 #include "msm_ion_priv.h"
 #include "ion_system_secure_heap.h"
 #include "ion_secure_util.h"
+#include "mi_extent_pool.h"
+
+#define MI_DMA_LARGE_ORDER 9
+#define MI_DMA_SEG_ORDER 4
 
 static gfp_t high_order_gfp_flags = (GFP_HIGHUSER | __GFP_ZERO | __GFP_NOWARN |
 				     __GFP_NORETRY) & ~__GFP_RECLAIM;
@@ -55,6 +59,22 @@ static inline unsigned int order_to_size(int order)
 static int ion_heap_is_msm_system_heap_type(enum ion_heap_type type)
 {
 	return type == ((enum ion_heap_type)ION_HEAP_TYPE_MSM_SYSTEM);
+}
+
+/*
+ * Secure prefetch builds a scratch ion_buffer with normal flags, then
+ * assigns its pages to a secure VM before returning them to a secure pool.
+ * Only real buffers created by the ION core can use native extents.
+ * Preserve legacy secure-pool order and per-segment ownership semantics.
+ */
+static bool mi_dma_normal_buffer(const struct ion_buffer *buffer)
+{
+	return (buffer->private_flags & ION_PRIV_FLAG_LIVE_BUFFER) &&
+	       ion_heap_is_msm_system_heap_type(buffer->heap->type) &&
+	       get_secure_vmid(buffer->flags) <= 0 &&
+	       !is_secure_allocation(buffer->flags) &&
+	       !(buffer->flags & ION_FLAGS_CP_MASK) &&
+	       !(buffer->flags & ION_FLAG_POOL_FORCE_ALLOC);
 }
 
 static struct page *alloc_buffer_page(struct ion_msm_system_heap *sys_heap,
@@ -140,6 +160,20 @@ void free_buffer_page(struct ion_msm_system_heap *heap,
 	bool cached = ion_buffer_cached(buffer);
 	int vmid = get_secure_vmid(buffer->flags);
 
+	if (IS_ENABLED(CONFIG_XIAOMI_DMABUF_HUGETLB) &&
+	    order == MI_DMA_LARGE_ORDER && PageHead(page) &&
+	    compound_order(page) == MI_DMA_LARGE_ORDER) {
+		/* Never release memory still owned by a secure domain. */
+		if (WARN_ON_ONCE(vmid > 0 || PagePrivate(page)))
+			return;
+#ifdef CONFIG_MM_STAT_UNRECLAIMABLE_PAGES
+		mod_node_page_state(page_pgdat(page), NR_UNRECLAIMABLE_PAGES,
+				    -(1 << order));
+#endif
+		__free_pages(page, order);
+		return;
+	}
+
 	if (!(buffer->flags & ION_FLAG_POOL_FORCE_ALLOC)) {
 		struct ion_msm_page_pool *pool;
 
@@ -185,13 +219,46 @@ page_info *alloc_largest_available(struct ion_msm_system_heap *heap,
 	if (!info)
 		return ERR_PTR(-ENOMEM);
 
+	if (mi_dma_large_enabled() &&
+	    mi_dma_normal_buffer(buffer) &&
+	    !fatal_signal_pending(current) && max_order >= MI_DMA_LARGE_ORDER &&
+	    size >= order_to_size(MI_DMA_LARGE_ORDER)) {
+		page = mi_extent_take(MI_DMA_LARGE_ORDER);
+		if (!page)
+			page = alloc_pages(high_order_gfp_flags | __GFP_COMP |
+					   __GFP_NOMEMALLOC, MI_DMA_LARGE_ORDER);
+		mi_dma_large_account(MI_DMA_LARGE_ORDER, !!page);
+		if (page) {
+			ion_pages_sync_for_device(heap->heap.dev, page,
+						  order_to_size(MI_DMA_LARGE_ORDER),
+						  DMA_BIDIRECTIONAL);
+			info->page = page;
+			info->order = MI_DMA_LARGE_ORDER;
+			info->from_pool = false;
+			INIT_LIST_HEAD(&info->list);
+			return info;
+		}
+	}
+
 	for (i = 0; i < NUM_ORDERS; i++) {
 		if (size < order_to_size(orders[i]))
 			continue;
 		if (max_order < orders[i])
 			continue;
 		from_pool = !(buffer->flags & ION_FLAG_POOL_FORCE_ALLOC);
-		page = alloc_buffer_page(heap, buffer, orders[i], &from_pool);
+		page = NULL;
+		if (from_pool && orders[i] == MI_DMA_SEG_ORDER &&
+		    mi_dma_normal_buffer(buffer) &&
+		    !fatal_signal_pending(current))
+			page = mi_extent_take(orders[i]);
+		if (page) {
+			from_pool = false;
+			ion_pages_sync_for_device(heap->heap.dev, page,
+						  order_to_size(orders[i]),
+						  DMA_BIDIRECTIONAL);
+		} else {
+			page = alloc_buffer_page(heap, buffer, orders[i], &from_pool);
+		}
 		if (IS_ERR(page))
 			continue;
 
@@ -254,26 +321,47 @@ force_alloc:
 	return alloc_largest_available(heap, buffer, size, max_order);
 }
 
-static void process_info(struct page_info *info,
-			 struct scatterlist *sg,
-			 struct scatterlist *sg_sync)
+static unsigned int info_nents(struct page_info *info)
 {
-	struct page *page = info->page;
+	if (IS_ENABLED(CONFIG_XIAOMI_DMABUF_HUGETLB) &&
+	    info->order == MI_DMA_LARGE_ORDER && PageHead(info->page) &&
+	    compound_order(info->page) == MI_DMA_LARGE_ORDER)
+		return 1U << (MI_DMA_LARGE_ORDER - MI_DMA_SEG_ORDER);
+	return 1;
+}
 
-	if (sg_sync) {
-		sg_set_page(sg_sync, page, (1 << info->order) * PAGE_SIZE, 0);
-		sg_dma_address(sg_sync) = page_to_phys(page);
+static void process_info(struct page_info *info, struct scatterlist **sg,
+			 struct scatterlist **sg_sync)
+{
+	unsigned int nents = info_nents(info);
+	unsigned int chunk = order_to_size(info->order) / nents;
+	unsigned int i;
+
+	for (i = 0; i < nents; i++) {
+		struct page *page = pfn_to_page(page_to_pfn(info->page) + ((i * chunk) >> PAGE_SHIFT));
+
+		if (sg_sync) {
+			sg_set_page(*sg_sync, page, chunk, 0);
+			sg_dma_address(*sg_sync) = page_to_phys(page);
+			*sg_sync = sg_next(*sg_sync);
+		}
+		sg_set_page(*sg, page, chunk, 0);
+		sg_dma_address(*sg) = page_to_phys(page);
+		*sg = sg_next(*sg);
 	}
-	sg_set_page(sg, page, (1 << info->order) * PAGE_SIZE, 0);
-	/*
-	 * This is not correct - sg_dma_address needs a dma_addr_t
-	 * that is valid for the the targeted device, but this works
-	 * on the currently targeted hardware.
-	 */
-	sg_dma_address(sg) = page_to_phys(page);
-
 	list_del(&info->list);
 	kfree(info);
+}
+
+/* The subsequent SG entries still belong to the same compound allocation. */
+static unsigned int extent_sg_skip(struct page *page, unsigned int *order)
+{
+	if (IS_ENABLED(CONFIG_XIAOMI_DMABUF_HUGETLB) && PageHead(page) &&
+	    compound_order(page) == MI_DMA_LARGE_ORDER) {
+		*order = MI_DMA_LARGE_ORDER;
+		return (1U << (MI_DMA_LARGE_ORDER - MI_DMA_SEG_ORDER)) - 1;
+	}
+	return 0;
 }
 
 static bool check_valid_vmid(int dest_vmid, struct ion_msm_system_heap *sys_heap)
@@ -332,7 +420,7 @@ static int ion_msm_system_heap_allocate(struct ion_heap *heap,
 	unsigned int nents_sync = 0;
 	unsigned long size_remaining = PAGE_ALIGN(size);
 	unsigned int max_order = orders[0];
-	unsigned int sz;
+	unsigned int sz, skip = 0, order;
 	int vmid = get_secure_vmid(buffer->flags);
 
 	if (size / PAGE_SIZE > totalram_pages() / 2)
@@ -357,6 +445,9 @@ static int ion_msm_system_heap_allocate(struct ion_heap *heap,
 		       __func__, vmid);
 		return -EINVAL;
 	}
+
+	if (mi_dma_large_enabled() && mi_dma_normal_buffer(buffer))
+		max_order = max(max_order, (unsigned int)MI_DMA_LARGE_ORDER);
 
 	INIT_LIST_HEAD(&pages);
 	INIT_LIST_HEAD(&pages_from_pool);
@@ -388,11 +479,11 @@ static int ion_msm_system_heap_allocate(struct ion_heap *heap,
 			list_add_tail(&info->list, &pages_from_pool);
 		} else {
 			list_add_tail(&info->list, &pages);
-			++nents_sync;
+			nents_sync += info_nents(info);
 		}
 		size_remaining -= sz;
 		max_order = info->order;
-		i++;
+		i += info_nents(info);
 	}
 
 	table = kzalloc(sizeof(*table), GFP_KERNEL);
@@ -426,19 +517,15 @@ static int ion_msm_system_heap_allocate(struct ion_heap *heap,
 						    struct page_info, list);
 		if (info && tmp_info) {
 			if (info->order >= tmp_info->order) {
-				process_info(info, sg, sg_sync);
-				sg_sync = sg_next(sg_sync);
+				process_info(info, &sg, &sg_sync);
 			} else {
-				process_info(tmp_info, sg, NULL);
+				process_info(tmp_info, &sg, NULL);
 			}
 		} else if (info) {
-			process_info(info, sg, sg_sync);
-			sg_sync = sg_next(sg_sync);
+			process_info(info, &sg, &sg_sync);
 		} else if (tmp_info) {
-			process_info(tmp_info, sg, NULL);
+			process_info(tmp_info, &sg, NULL);
 		}
-		sg = sg_next(sg);
-
 	} while (sg);
 
 	if (nents_sync) {
@@ -471,14 +558,19 @@ err_free_sg2:
 			goto err_free_table_sync;
 err_free:
 	for_each_sg(table->sgl, sg, table->nents, i) {
+		if (skip) {
+			skip--;
+			continue;
+		}
+		order = get_order(sg->length);
+		skip = extent_sg_skip(sg_page(sg), &order);
 		if (!PagePrivate(sg_page(sg))) {
 			/* Pages from buddy are not zeroed. Bypass pool */
 			buffer->private_flags |= ION_PRIV_FLAG_SHRINKER_FREE;
 		} else {
 			buffer->private_flags &= ~ION_PRIV_FLAG_SHRINKER_FREE;
 		}
-		free_buffer_page(sys_heap, buffer, sg_page(sg),
-				 get_order(sg->length));
+		free_buffer_page(sys_heap, buffer, sg_page(sg), order);
 	}
 err_free_table_sync:
 	if (nents_sync)
@@ -507,6 +599,7 @@ static void ion_msm_system_heap_free(struct ion_buffer *buffer)
 	struct sg_table *table = buffer->sg_table;
 	struct scatterlist *sg;
 	int i;
+	unsigned int skip = 0, order;
 	int vmid = get_secure_vmid(buffer->flags);
 
 	if (!(buffer->private_flags & ION_PRIV_FLAG_SHRINKER_FREE) &&
@@ -524,9 +617,15 @@ static void ion_msm_system_heap_free(struct ion_buffer *buffer)
 			return;
 	}
 
-	for_each_sg(table->sgl, sg, table->nents, i)
-		free_buffer_page(sys_heap, buffer, sg_page(sg),
-				 get_order(sg->length));
+	for_each_sg(table->sgl, sg, table->nents, i) {
+		if (skip) {
+			skip--;
+			continue;
+		}
+		order = get_order(sg->length);
+		skip = extent_sg_skip(sg_page(sg), &order);
+		free_buffer_page(sys_heap, buffer, sg_page(sg), order);
+	}
 	sg_free_table(table);
 	kfree(table);
 	kfree(buffer->priv_virt);

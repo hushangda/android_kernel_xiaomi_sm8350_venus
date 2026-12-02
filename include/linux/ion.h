@@ -86,6 +86,8 @@ struct ion_heap_ops {
  * returned to the system allocator.
  */
 #define ION_PRIV_FLAG_SHRINKER_FREE BIT(0)
+/* Set only by ion_buffer_create, never by secure prefetch scratch buffers. */
+#define ION_PRIV_FLAG_LIVE_BUFFER BIT(1)
 
 /**
  * struct ion_heap - represents a heap in the system

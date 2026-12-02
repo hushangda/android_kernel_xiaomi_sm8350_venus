@@ -47,6 +47,7 @@ static struct ion_buffer *ion_buffer_create(struct ion_heap *heap,
 	buffer->heap = heap;
 	buffer->flags = flags;
 	buffer->size = len;
+	buffer->private_flags = ION_PRIV_FLAG_LIVE_BUFFER;
 
 	ret = heap->ops->allocate(heap, buffer, len, flags);
 
