@@ -311,6 +311,8 @@ CONFIG_PCIE_DW_PLAT_EP=y
 CONFIG_PCIE_QCOM=y
 CONFIG_PCIE_KIRIN=y
 CONFIG_PCI_ENDPOINT=y
+CONFIG_EXTRA_FIRMWARE="st_fts_k2.ftb aw8697_haptic.bin cs35l41-dsp1-spk-prot-revb2.wmfw cs35l41-dsp1-spk-prot-revb2.bin cs35l41-dsp1-spk-prot-RCV-revb2.bin"
+CONFIG_EXTRA_FIRMWARE_DIR="prebuilts/firmware/venus"
 CONFIG_FW_LOADER_USER_HELPER=y
 CONFIG_FW_LOADER_USER_HELPER_FALLBACK=y
 # CONFIG_FW_CACHE is not set

@@ -17,9 +17,9 @@
 
 ## 从源码根目录构建
 
-下例适用于 Linux x86_64 主机，使用 Android NDK r29 的 Clang 21.0.0 和 pahole v1.30。源码目录与 `venus-6.18.65-firmware/`、`venus-6.18.65-toolchains/` 并列。已有开发输出在 `venus-6.18.65-out/`，下例首次构建使用新的 `venus-6.18.65-build/`。
+下例适用于 Linux x86_64 主机，使用 Android NDK r29 的 Clang 21.0.0 和 pahole v1.30。源码内置构建所需的五个原机固件（`prebuilts/firmware/venus/`）。NDK 与 pahole 是外部工具依赖；`OUT_DIR` 使用源码之外的目录，避免污染源码。
 
-固件目录中需要这五个 Venus 文件。构建会将其嵌入内核。
+源码内的固件目录包含这五个经 SHA-256 核验的 Venus 文件。构建会将其嵌入内核。
 
 - `st_fts_k2.ftb`
 - `aw8697_haptic.bin`
@@ -32,7 +32,8 @@ work=$(cd .. && pwd)
 ndk=${ANDROID_NDK_HOME:-"$HOME/Android/Sdk/ndk/29.0.14206865"}
 export TOOLCHAIN_BIN=${TOOLCHAIN_BIN:-"$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"}
 export PAHOLE=${PAHOLE:-"$work/venus-6.18.65-toolchains/pahole-v1.30/bin/pahole"}
-export OUT_DIR=${OUT_DIR:-"$work/venus-6.18.65-build"}
+export LD_LIBRARY_PATH="$(dirname "$PAHOLE")/../lib:$(dirname "$PAHOLE")/../lib64:${LD_LIBRARY_PATH:-}"
+export OUT_DIR=${OUT_DIR:-"$PWD-out"}
 mkdir -p "$OUT_DIR"
 test -f "$OUT_DIR/.config" || cp configs/venus_6.18.65_verified.config "$OUT_DIR/.config"
 
@@ -107,17 +108,21 @@ The final kernel Image.gz SHA-256 is recorded in `FINAL_BUILD_PROVENANCE.json` i
 
 This is a source snapshot, not a flash script. No boot/vendor_boot/dtbo/vbmeta partitions are modified by copying or building this source.
 
-## Independent clean-copy full build result
+## 当前整理版本
 
-A full build was completed from this clean source directory on 2026-12-01:
+本目录从经过 2026-12-02 15:16 全量干净构建验证的
+`7fb1942b9ef98a5fe174e510af4e5c8dcdda210a` 创建。保留所有驱动、内核
+功能实现、KernelSU 源码及原始官方 LKM 构建输入。历史构建日志和二进制构建
+产物存于源码之外。
 
-- `Image.gz modules`: exit code 0
-- Official SukiSU ABI verification: PASS
-- Venus build identity verification: PASS
-- Archived `.config` and generated `.config`: byte-identical (SHA-256 recorded)
-- Build log: `docs/clean-copy-full-build.log`
-- Machine-readable result: `docs/CLEAN_COPY_BUILD_VERIFICATION.json`
-- Artifact checksums: `docs/clean-copy-build-artifacts.sha256`
-- Build output directory: `/home/abc/venus-6.18.65-clean-out`
+清理后的唯一构建语义调整是固件目录移入源码、首次构建默认使用完整验证配置；
+没有撤销此前的内核功能、驱动或相机修复。
 
-The newly rebuilt `Image.gz` is a fresh clean-copy build artifact. It was not separately boot-tested on the phone; the earlier boot-tested image and its manifest are retained in the provenance path above. Do not treat a successful compile as a new device boot test.
+本轮 16 项原生内置实现保留；原厂供体专有算法并非全部等价复现。
+延后的 gpu_stats、gpu_freq_stats、minet、metis、wonder 未新增重构。
+ARM32 的历史 vendor DTS 符号链接未改动；不影响 ARM64 Venus 的 Image.gz 构建。
+原机 DTB/DTBO、vendor、ROM 等并非此源码快照的一部分。
+
+既有验证资料：
+`/home/abc/WORK/venus-6.18.65-source-20261202/`
+。真机验证以此前临时启动的对应镜像为准，不把新编译成功等同于新真机测试。

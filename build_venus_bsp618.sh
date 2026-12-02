@@ -2,7 +2,7 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")" && pwd)
-out=${OUT_DIR:-"$root/out-venus-bsp618"}
+out=${OUT_DIR:-"${root}-out"}
 mode=${SUKISU_LKM_MODE:-official}
 case "$mode" in
     official|local) ;;
@@ -70,9 +70,13 @@ PY
     )
 fi
 
-# Reuse the validated board configuration, including firmware/runtime fixes.
-# REUSE_CONFIG=0 explicitly regenerates it from the board defconfig.
-if [[ ${REUSE_CONFIG:-1} == 1 && -f $out/.config ]]; then
+# First build uses the complete validated configuration, not a reduced
+# board defconfig. Existing output configurations remain user-controlled.
+# REUSE_CONFIG=0 explicitly regenerates the board defconfig.
+if [[ ${REUSE_CONFIG:-1} == 1 ]]; then
+    if [[ ! -f $out/.config ]]; then
+        cp "$root/configs/venus_6.18.65_verified.config" "$out/.config"
+    fi
     make "${args[@]}" olddefconfig
 else
     make "${args[@]}" venus_bsp618_defconfig
