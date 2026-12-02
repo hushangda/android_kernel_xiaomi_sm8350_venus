@@ -11,6 +11,23 @@ config QCOM_KGSL
 	  on QTI targets. This includes power management, memory management,
 	  and scheduling for the Adreno GPUs.
 
+config VENUS_POWERINSIGHT_GPU
+	bool "Xiaomi Venus PowerInsight GPU statistics"
+	depends on MACH_XIAOMI_VENUS && QCOM_KGSL
+	default y
+	help
+	  Expose the PowerInsight GPU statistics ioctls on /dev/powerinsight.
+	  Frequency, busy time and idle time come from the Adreno KGSL driver.
+
+config VENUS_POWERINSIGHT_MODEM
+	bool "Xiaomi Venus modem GLINK wake events"
+	depends on VENUS_POWERINSIGHT_GPU && QCOM_KGSL=y && PM_SLEEP
+	depends on ARCH_LAHAINA && QRTR=y && QRTR_SMD=y && RPMSG_QCOM_GLINK_NATIVE=y
+	default y
+	help
+	  Let the PowerInsight HAL drain modem QRTR packets attributed to the
+	  first hard wake request of a system suspend.
+
 config DEVFREQ_GOV_QCOM_ADRENO_TZ
 	tristate "Qualcomm Technologies, Inc. GPU frequency governor"
 	depends on PM_DEVFREQ && QCOM_KGSL

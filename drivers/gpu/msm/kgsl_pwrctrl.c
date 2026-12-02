@@ -2292,7 +2292,9 @@ int kgsl_gpu_stat(struct kgsl_gpu_freq_stat *stats, u32 numfreq)
 	for (i = 0; i < pwr->num_pwrlevels; i++) {
 		stats[i].freq = pwr->pwrlevels[i].gpu_freq;
 		stats[i].active_time = pwr->clock_times[i];
-		stats[i].idle_time = pwr->time_in_pwrlevel[i] - pwr->clock_times[i];
+		/* Hardware busy and elapsed time are sampled on different clocks. */
+		stats[i].idle_time = pwr->time_in_pwrlevel[i] -
+			min(pwr->time_in_pwrlevel[i], pwr->clock_times[i]);
 	}
 	mutex_unlock(&device->mutex);
 

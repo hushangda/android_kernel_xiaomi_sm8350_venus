@@ -12,6 +12,7 @@
 #include <linux/capability.h>
 #include <linux/export.h>
 #include <linux/suspend.h>
+#include <linux/venus_modem_wake.h>
 #include <linux/seq_file.h>
 #include <linux/debugfs.h>
 #include <linux/pm_wakeirq.h>
@@ -935,6 +936,17 @@ bool pm_wakeup_pending(void)
 	return ret || atomic_read(&pm_abort_suspend) > 0;
 }
 EXPORT_SYMBOL_GPL(pm_wakeup_pending);
+
+#ifdef CONFIG_VENUS_POWERINSIGHT_MODEM
+/* Same hard-wakeup request as pm_system_wakeup(), with first-waker attribution. */
+bool pm_system_wakeup_first(void)
+{
+	bool first = atomic_inc_return(&pm_abort_suspend) == 1;
+
+	s2idle_wake();
+	return first;
+}
+#endif
 
 void pm_system_wakeup(void)
 {

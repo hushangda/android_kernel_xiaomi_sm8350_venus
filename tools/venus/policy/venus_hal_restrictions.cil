@@ -1,0 +1,25 @@
+; These services inherit generic domain rules from two different Android policy
+; generations. Remove only their inherited permissions forbidden by the other
+; generation. They use vendor executables, Binder, KGSL and netlink.
+(typeattribute venus_compat_hal_domain)
+(typeattributeset venus_compat_hal_domain (minetd hal_minetaidlservice_default hal_mipowerservice_default venus_wifi_powerd))
+(typeattribute venus_compat_hal_exec)
+(typeattributeset venus_compat_hal_exec (minetd_exec hal_minetaidlservice_default_exec hal_mipowerservice_default_exec venus_wifi_powerd_exec))
+; Legacy vendor property restrictions and the platform charger property boundary.
+(deny venus_compat_hal_domain mediadrm_config_prop (file (read open)))
+(deny venus_compat_hal_domain device_config_runtime_native_boot_prop (file (read open)))
+(deny venus_compat_hal_domain device_config_runtime_native_prop (file (read open)))
+(deny venus_compat_hal_domain device_config_media_native_prop (file (read open)))
+(deny venus_compat_hal_domain charger_status_prop (file (read open)))
+; The new domains run vendor binaries and do not execute the platform shell.
+(deny venus_compat_hal_domain shell_exec (file (ioctl read getattr lock map execute open watch watch_reads execute_no_trans)))
+(deny venus_compat_hal_domain toolbox_exec (file (ioctl read getattr lock map execute open watch watch_reads execute_no_trans)))
+(deny venus_compat_hal_domain cgroup_desc_file (file (ioctl read getattr lock map open watch watch_reads)))
+(deny heapprofd venus_compat_hal_exec (file (ioctl read getattr lock map open watch watch_reads)))
+(deny venus_compat_hal_domain heapprofd (unix_stream_socket (connectto)))
+(deny venus_compat_hal_domain traced_perf (unix_stream_socket (connectto)))
+(deny venus_compat_hal_domain prng_seeder (unix_stream_socket (connectto)))
+; Platform vendor domains must use the vendor data tree.
+(deny venus_compat_hal_domain system_userdir_file (dir (search)))
+(deny venus_compat_hal_domain zoneinfo_data_file (dir (ioctl read getattr lock open watch watch_reads search)))
+(deny venus_compat_hal_domain zoneinfo_data_file (file (lock open watch watch_reads)))

@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config XIAOMI_MINET
+	tristate "Xiaomi MiNet application network statistics"
+	depends on INET && IPV6 && NETFILTER && NF_CONNTRACK && ANDROID_VENDOR_OEM_DATA
+	help
+	  Provide the minet_genl interface used by Xiaomi's minetd to monitor
+	  selected UIDs and report activity on the WLAN interface.

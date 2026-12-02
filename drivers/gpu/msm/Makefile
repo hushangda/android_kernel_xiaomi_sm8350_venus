@@ -21,6 +21,7 @@ msm_kgsl-y = \
 	kgsl_util.o
 
 msm_kgsl-$(CONFIG_COMPAT) += kgsl_compat.o
+msm_kgsl-$(CONFIG_VENUS_POWERINSIGHT_GPU) += kgsl_powerinsight.o
 msm_kgsl-$(CONFIG_DEBUG_FS) += kgsl_debugfs.o
 msm_kgsl-$(CONFIG_ARM_SMMU) += kgsl_iommu.o
 msm_kgsl-$(CONFIG_SYNC_FILE) += kgsl_sync.o
@@ -47,6 +48,7 @@ msm_kgsl-y += \
 	adreno_a6xx_snapshot.o \
 	adreno_cp_parser.o \
 	adreno_dispatch.o \
+	adreno_work_period.o \
 	adreno_drawctxt.o \
 	adreno_hwsched.o \
 	adreno_ioctl.o \

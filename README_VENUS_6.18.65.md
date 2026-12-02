@@ -119,10 +119,17 @@ This is a source snapshot, not a flash script. No boot/vendor_boot/dtbo/vbmeta p
 没有撤销此前的内核功能、驱动或相机修复。
 
 本轮 16 项原生内置实现保留；原厂供体专有算法并非全部等价复现。
-延后的 gpu_stats、gpu_freq_stats、minet、metis、wonder 未新增重构。
+该快照延后的五项在下文记录后续适配情况。
 ARM32 的历史 vendor DTS 符号链接未改动；不影响 ARM64 Venus 的 Image.gz 构建。
 原机 DTB/DTBO、vendor、ROM 等并非此源码快照的一部分。
 
 既有验证资料：
 `/home/abc/WORK/venus-6.18.65-source-20261202/`
 。真机验证以此前临时启动的对应镜像为准，不把新编译成功等同于新真机测试。
+
+## Venus 新 ROM 的 GPU、网络和调度接口
+
+- `CONFIG_VENUS_POWERINSIGHT_GPU` 通过 `/dev/powerinsight` 向小米 GPU ioctl 提供 Adreno 660 各频率的忙时和空闲时间。内核从 KGSL 取得 Hz、µs 累计计数，按 PowerInsight 的读取周期返回差值。ROM 侧的 V2 AIDL 服务与依赖由 [MiPowerHAL 提取脚本](tools/venus/mipowerhal/stage.sh) 从供体生成。[小米 17 GPU 接口参考](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/tree/45705be1220b4cfa8100516ad86711656c0b634e/drivers/powerinsight)
+- `CONFIG_XIAOMI_MINET` 提供 `minet_genl` 以及按 UID 的网络统计和 WLAN 活动通知。配套 `minetd`、Binder 服务与 init 文件见 [MiNet](tools/venus/minet/)。
+- `CONFIG_XIAOMI_METIS_PERSIST_VIP` 提供持久 VIP TID 的登记和清除，通过 Venus WALT 的 MVP 队列调度。该选项只覆盖这个接口，完整 Metis 版本、`/dev/metis` 和其余 TurboSched 策略仍待适配。[SurfaceFlinger 配套](tools/venus/metis/)
+- Venus 真机 WLAN 是 QCA6490，PCI ID 为 `17cb:1103`。已查的 18P Wonder 物理后端面向其他 PCI ID 或 IPCI。当前 Venus 的设备树和驱动缺少匹配的 WonderTap 提供方。板级配置保留现有 WLAN 路径。

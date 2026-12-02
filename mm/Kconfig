@@ -1559,8 +1559,8 @@ config XIAOMI_DYNAMIC_READAHEAD
 	depends on MMU && SYSFS
 	default n
 	help
-	  Expose the Xiaomi ROM fault_around switch and apply it to native
-	  read fault-around. Demand faults remain unchanged.
+	  Allow the Xiaomi framework to disable native read fault-around for
+	  selected package UIDs. Writing zero to fault_around clears the list.
 
 config XIAOMI_LOW_LAT_MEM_DFX
 	bool "Xiaomi ROM allocation latency diagnostics"

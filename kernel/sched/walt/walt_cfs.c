@@ -1203,7 +1203,10 @@ int walt_get_mvp_task_prio(struct task_struct *p)
 	if (walt_binder_low_latency_task(p))
 		return WALT_BINDER_MVP;
 
-	if (task_rtg_high_prio(p))
+	if (task_rtg_high_prio(p) ||
+	    (IS_ENABLED(CONFIG_XIAOMI_METIS_PERSIST_VIP) &&
+	     p->sched_class == &fair_sched_class &&
+	     walt_flag_test(p, WALT_METIS_PERSIST_VIP)))
 		return WALT_RTG_MVP;
 
 	return WALT_NOT_MVP;

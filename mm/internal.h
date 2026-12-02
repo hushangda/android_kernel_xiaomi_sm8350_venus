@@ -439,6 +439,14 @@ static inline vm_fault_t vmf_anon_prepare(struct vm_fault *vmf)
 
 vm_fault_t do_swap_page(struct vm_fault *vmf);
 vm_fault_t handle_pte_fault(struct vm_fault *vmf);
+#ifdef CONFIG_XIAOMI_DYNAMIC_READAHEAD
+bool mi_fault_around_enabled(struct mm_struct *mm);
+#else
+static inline bool mi_fault_around_enabled(struct mm_struct *mm)
+{
+	return true;
+}
+#endif
 void folio_rotate_reclaimable(struct folio *folio);
 bool __folio_end_writeback(struct folio *folio);
 void deactivate_file_folio(struct folio *folio);

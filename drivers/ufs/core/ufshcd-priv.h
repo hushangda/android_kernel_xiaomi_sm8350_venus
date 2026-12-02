@@ -16,6 +16,9 @@ struct ufs_hba_priv {
 	 * the last disabler drops it back to zero. Guarded by ahit_mutex.
 	 */
 	int ahit_disable_depth;
+	/* Android idle maintenance only overrides the automatic BKOPS threshold. */
+	atomic64_t manual_gc_until;	/* CLOCK_BOOTTIME seconds, zero when idle */
+	bool manual_gc_disabled;	/* protected by host_sem */
 };
 
 static inline struct ufs_hba_priv *to_hba_priv(struct ufs_hba *hba)

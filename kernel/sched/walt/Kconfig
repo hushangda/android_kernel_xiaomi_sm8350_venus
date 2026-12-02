@@ -14,6 +14,14 @@ config SCHED_WALT
 	used to guide task placement as well as task frequency requirements
 	for cpufreq governors.
 
+config XIAOMI_METIS_PERSIST_VIP
+	bool "Xiaomi Metis persistent VIP task controls"
+	depends on SCHED_WALT=y && SYSFS
+	help
+	  Allow privileged userspace to mark up to eight individual threads
+	  as persistent VIP through the Metis sysfs task controls. Runnable
+	  fair-class threads share the native WALT MVP queue and its budget.
+
 config SCHED_WALT_LEGACY_SCHEDUTIL
 	bool "Expose WALT governor through the legacy schedutil interface"
 	depends on SCHED_WALT=y && CPU_FREQ_GOV_SCHEDUTIL=y

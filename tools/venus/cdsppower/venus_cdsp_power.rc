@@ -1,0 +1,4 @@
+service venus_cdsp_power /vendor/bin/venus_cdsp_power
+    class late_start
+    user system
+    group system

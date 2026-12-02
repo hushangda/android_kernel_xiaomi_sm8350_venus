@@ -19,6 +19,7 @@
 #include <linux/wait.h>
 #include <linux/tty.h>
 #include <linux/suspend.h>
+#include <linux/venus_modem_wake.h>
 #include <linux/workqueue.h>
 #include <linux/mailbox_client.h>
 #include <soc/qcom/subsystem_notif.h>
@@ -76,6 +77,9 @@ struct glink_defer_cmd {
  * @node:	list node
  */
 struct glink_core_rx_intent {
+#ifdef CONFIG_VENUS_POWERINSIGHT_MODEM
+	u64 modem_wake_ns;
+#endif
 	void *data;
 	u32 id;
 	size_t size;
@@ -166,6 +170,9 @@ enum {
  * @intent_req_wq: wait queue for intent_req signalling
  */
 struct glink_channel {
+#ifdef CONFIG_VENUS_POWERINSIGHT_MODEM
+	u64 callback_wake_ns;
+#endif
 	struct rpmsg_endpoint ept;
 
 	struct rpmsg_device *rpdev;
@@ -948,7 +955,21 @@ static int qcom_glink_rx_defer(struct qcom_glink *glink, size_t extra)
 	return 0;
 }
 
-static int qcom_glink_rx_data(struct qcom_glink *glink, size_t avail)
+#ifdef CONFIG_VENUS_POWERINSIGHT_MODEM
+/* Only callable from the transport's synchronous receive callback. */
+u64 venus_glink_modem_wake_time(const struct rpmsg_endpoint *ept)
+{
+	const struct glink_channel *channel;
+
+	if (!ept || ept->ops != &glink_endpoint_ops)
+		return 0;
+	channel = container_of(ept, struct glink_channel, ept);
+	lockdep_assert_held(&channel->recv_lock);
+	return channel->callback_wake_ns;
+}
+#endif
+
+static int qcom_glink_rx_data(struct qcom_glink *glink, size_t avail, u64 wake_ns)
 {
 	struct glink_core_rx_intent *intent;
 	struct glink_channel *channel;
@@ -1038,6 +1059,13 @@ static int qcom_glink_rx_data(struct qcom_glink *glink, size_t avail)
 		goto advance_rx;
 	}
 
+#ifdef CONFIG_VENUS_POWERINSIGHT_MODEM
+	/* Keep the timestamp with this specific intent, including fragments.
+	 * Other GLINK channels and unvalidated messages cannot inherit it.
+	 */
+	if (wake_ns && !strcmp(channel->name, "IPCRTR"))
+		intent->modem_wake_ns = wake_ns;
+#endif
 	qcom_glink_rx_peek(glink, intent->data + intent->offset,
 			   sizeof(hdr), chunk_size);
 	intent->offset += chunk_size;
@@ -1045,6 +1073,10 @@ static int qcom_glink_rx_data(struct qcom_glink *glink, size_t avail)
 	/* Handle message when no fragments remain to be received */
 	if (!left_size) {
 		spin_lock(&channel->recv_lock);
+#ifdef CONFIG_VENUS_POWERINSIGHT_MODEM
+		channel->callback_wake_ns = intent->modem_wake_ns;
+		intent->modem_wake_ns = 0;
+#endif
 		if (channel->ept.cb) {
 			channel->ept.cb(channel->ept.rpdev,
 					intent->data,
@@ -1052,6 +1084,9 @@ static int qcom_glink_rx_data(struct qcom_glink *glink, size_t avail)
 					channel->ept.priv,
 					RPMSG_ADDR_ANY);
 		}
+#ifdef CONFIG_VENUS_POWERINSIGHT_MODEM
+		channel->callback_wake_ns = 0;
+#endif
 		spin_unlock(&channel->recv_lock);
 
 		intent->offset = 0;
@@ -1274,6 +1309,9 @@ static void qcom_glink_handle_signals(struct qcom_glink *glink,
 
 #ifdef CONFIG_ARCH_LAHAINA
 static atomic_t glink_noirq_parents = ATOMIC_INIT(0);
+#ifdef CONFIG_VENUS_POWERINSIGHT_MODEM
+static atomic_t glink_wake_recorded = ATOMIC_INIT(0);
+#endif
 
 static int glink_suspend_noirq(struct device *dev)
 {
@@ -1283,7 +1321,11 @@ static int glink_suspend_noirq(struct device *dev)
 
 static int glink_resume_noirq(struct device *dev)
 {
-	atomic_dec(&glink_noirq_parents);
+	if (atomic_dec_and_test(&glink_noirq_parents)) {
+#ifdef CONFIG_VENUS_POWERINSIGHT_MODEM
+		atomic_set(&glink_wake_recorded, 0);
+#endif
+	}
 	return 0;
 }
 
@@ -1301,11 +1343,25 @@ void qcom_glink_native_rx(struct qcom_glink *glink)
 	unsigned int param2;
 	unsigned int avail;
 	unsigned int cmd;
+	u64 wake_ns = 0;
 	int ret = 0;
 
 #ifdef CONFIG_ARCH_LAHAINA
-	if (atomic_read(&glink_noirq_parents))
+	if (atomic_read(&glink_noirq_parents)) {
+#ifdef CONFIG_VENUS_POWERINSIGHT_MODEM
+		/* GLINK SMEM uses IRQF_NO_SUSPEND and itself requests the wake.
+		 * A prior hard wake or a separately identified waking IRQ makes
+		 * attribution ambiguous. Only the first command on the modem
+		 * edge can carry the timestamp; a later data packet cannot.
+		 */
+		if (pm_system_wakeup_first() && !pm_wakeup_irq() &&
+		    !atomic_xchg(&glink_wake_recorded, 1) &&
+		    !strcmp(glink->label, "modem"))
+			wake_ns = ktime_get_boottime_ns();
+#else
 		pm_system_wakeup();
+#endif
+	}
 #endif
 	/* To wakeup any blocking writers */
 	wake_up_all(&glink->tx_avail_notify);
@@ -1338,7 +1394,7 @@ void qcom_glink_native_rx(struct qcom_glink *glink)
 			break;
 		case GLINK_CMD_TX_DATA:
 		case GLINK_CMD_TX_DATA_CONT:
-			ret = qcom_glink_rx_data(glink, avail);
+			ret = qcom_glink_rx_data(glink, avail, wake_ns);
 			break;
 		case GLINK_CMD_READ_NOTIF:
 			qcom_glink_rx_read_notif(glink);
@@ -1364,6 +1420,7 @@ void qcom_glink_native_rx(struct qcom_glink *glink)
 			break;
 		}
 
+		wake_ns = 0;
 		if (ret)
 			break;
 	}

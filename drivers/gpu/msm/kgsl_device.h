@@ -440,6 +440,7 @@ struct kgsl_context {
  * @frame_count: Count for the number of frames processed
  */
 struct kgsl_process_private {
+	uid_t uid;
 	unsigned long priv;
 	struct pid *pid;
 	char comm[TASK_COMM_LEN];

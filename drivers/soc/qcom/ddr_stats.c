@@ -9,6 +9,8 @@
 #include <linux/errno.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/compat.h>
+#include <linux/miscdevice.h>
 #include <linux/mailbox_client.h>
 #include <linux/mailbox/qmp.h>
 #include <linux/module.h>
@@ -77,9 +79,94 @@ static struct ddr_stats_platform_data *ddr_pdata;
 
 static inline u64 get_time_in_msec(u64 counter)
 {
-	do_div(counter, MSM_ARCH_TIMER_FREQ);
-	counter *= MSEC_PER_SEC;
-	return counter;
+	return div_u64(counter, MSM_ARCH_TIMER_FREQ / MSEC_PER_SEC);
+}
+
+/* The Qualcomm userspace ABI encodes a pointer size in the request and
+ * expects up to twenty 32-byte sleep records. Accumulated time is in ms.
+ * Older Lahaina DTs publish the DDR table through this driver only.
+ */
+struct ddr_sleep_record {
+	u32 name;
+	u32 count;
+	u64 last_entered;
+	u64 last_exited;
+	u64 accumulated;
+};
+
+static DEFINE_MUTEX(ddr_abi_lock);
+static struct ddr_stats_platform_data *ddr_abi;
+
+static long ddr_sleep_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+{
+	struct ddr_sleep_record records[MAX_NUM_MODES] = {};
+	void __iomem *entry;
+	int i;
+
+	if (cmd != _IOR(0x9d, 13, __u64) && cmd != _IOR(0x9d, 13, __u32))
+		return -ENOTTY;
+
+	mutex_lock(&ddr_abi_lock);
+	if (!ddr_abi) {
+		mutex_unlock(&ddr_abi_lock);
+		return -ENODEV;
+	}
+	entry = ddr_abi->reg + offsetof(struct ddr_stats_data, entry);
+	for (i = 0; i < ddr_abi->entry_count; ++i, entry += sizeof(struct stats_entry)) {
+		records[i].name = readl_relaxed(entry + offsetof(struct stats_entry, name));
+		records[i].count = readl_relaxed(entry + offsetof(struct stats_entry, count));
+		records[i].accumulated = get_time_in_msec(readq_relaxed(entry +
+						offsetof(struct stats_entry, duration)));
+		/* These two fields are reserved by the DDR variant of the ABI. */
+		records[i].last_entered = records[i].last_exited = 0xdeaddead;
+	}
+	mutex_unlock(&ddr_abi_lock);
+	return copy_to_user((void __user *)arg, records, sizeof(records)) ? -EFAULT : 0;
+}
+
+static const struct file_operations ddr_sleep_fops = {
+	.owner = THIS_MODULE,
+	.unlocked_ioctl = ddr_sleep_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+};
+
+static struct miscdevice ddr_sleep_dev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "stats",
+	.fops = &ddr_sleep_fops,
+	.mode = 0400,
+};
+
+static void ddr_sleep_unregister(void *unused)
+{
+	misc_deregister(&ddr_sleep_dev);
+	mutex_lock(&ddr_abi_lock);
+	ddr_abi = NULL;
+	mutex_unlock(&ddr_abi_lock);
+}
+
+static int ddr_sleep_register(struct device *dev, struct ddr_stats_platform_data *pd)
+{
+	struct device_node *node;
+	bool native;
+	int ret;
+
+	if (!of_machine_is_compatible("qcom,lahaina"))
+		return 0;
+	node = of_find_compatible_node(NULL, NULL, "qcom,subsystem-sleep-stats");
+	native = node && of_device_is_available(node);
+	of_node_put(node);
+	if (native)
+		return 0;
+
+	mutex_lock(&ddr_abi_lock);
+	ret = misc_register(&ddr_sleep_dev);
+	if (!ret)
+		ddr_abi = pd;
+	mutex_unlock(&ddr_abi_lock);
+	if (ret)
+		return ret;
+	return devm_add_action_or_reset(dev, ddr_sleep_unregister, NULL);
 }
 
 static ssize_t ddr_stats_append_data_to_buf(char *buf, int length, int *count,
@@ -193,13 +280,12 @@ int ddr_stats_get_residency(int freq_count, struct ddr_freq_residency *data)
 
 	ddr_stats_fill_data(reg, ddr_pdata->entry_count, stats_data, &duration);
 
-	for (i = 0, j = 0; i < ddr_pdata->entry_count; i++) {
+	for (i = 0, j = 0; i < ddr_pdata->entry_count && j < num; i++) {
 		name = stats_data[i].name;
 		if (((name >> 8) & 0xFF) == 0x1) {
 			data[j].freq = name >> 16;
 			data[j].residency = stats_data[i].duration;
-			if (++j > num)
-				break;
+			++j;
 		}
 		reg += sizeof(struct stats_entry);
 	}
@@ -366,9 +452,9 @@ static int ddr_stats_probe(struct platform_device *pdev)
 
 	ddr_pdata->entry_count = readl_relaxed(ddr_pdata->reg + offsetof(struct ddr_stats_data,
 				    entry_count));
-	if (ddr_pdata->entry_count > MAX_NUM_MODES) {
+	if (!ddr_pdata->entry_count || (unsigned int)ddr_pdata->entry_count > MAX_NUM_MODES) {
 		pr_err("Invalid entry count\n");
-		return 0;
+		return -EINVAL;
 	}
 
 	reg = ddr_pdata->reg + offsetofend(struct ddr_stats_data, entry_count);
@@ -392,6 +478,9 @@ static int ddr_stats_probe(struct platform_device *pdev)
 	if (IS_ERR(ddr_pdata->stats_mbox_ch))
 		ddr_pdata->read_ddr_vote = false;
 
+	i = ddr_sleep_register(&pdev->dev, ddr_pdata);
+	if (i)
+		dev_warn(&pdev->dev, "DDR statistics character device unavailable: %d\n", i);
 	return ddr_stats_create_sysfs(pdev, ddr_pdata);
 }
 

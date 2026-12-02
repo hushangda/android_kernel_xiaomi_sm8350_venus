@@ -17,9 +17,13 @@ enum power_supply_property {
  POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN, POWER_SUPPLY_PROP_MODEL_NAME,
  POWER_SUPPLY_PROP_CHARGE_COUNTER, POWER_SUPPLY_PROP_TEMP,
  POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT,
- POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX, PROP_COUNT
+ POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX, POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG,
+ POWER_SUPPLY_PROP_TIME_TO_FULL_AVG, PROP_COUNT
 };
-enum { PSY_TYPE_BATTERY };
+enum { PSY_TYPE_BATTERY, BATT_MODEL_NAME = POWER_SUPPLY_PROP_MODEL_NAME };
+enum battery_time_format { BATTERY_TIME_UNIDENTIFIED, BATTERY_TIME_NATIVE, BATTERY_TIME_BQ_MINUTES };
+#define U16_MAX UINT16_MAX
+#define READ_ONCE(v) (v)
 struct class { int unused; };
 struct class_attribute { int unused; };
 struct power_supply { void *data; };
@@ -32,12 +36,13 @@ struct psy_state {
 };
 struct battery_chg_dev {
  struct psy_state psy_list[1];
+ enum battery_time_format time_format;
  struct class battery_class;
  int fake_soc, curr_thermal_level, num_thermal_levels;
 };
 static int battery_psy_get_prop(struct power_supply *, enum power_supply_property,
  union power_supply_propval *);
-static ssize_t charge_counter_show(struct class *, struct class_attribute *, char *);
+static ssize_t charge_counter_show(const struct class *, const struct class_attribute *, char *);
 static void *power_supply_get_drvdata(struct power_supply *p) { return p->data; }
 static int get_property_id(struct psy_state *p, enum power_supply_property id)
 {
@@ -46,7 +51,11 @@ static int get_property_id(struct psy_state *p, enum power_supply_property id)
 static int read_property_id(struct battery_chg_dev *d, struct psy_state *p, unsigned id)
 {
  (void)d; assert(id < PROP_COUNT); p->reads[id]++;
- if (!p->error[id]) p->prop[id] = p->remote[id];
+ if (!p->error[id]) {
+  p->prop[id] = p->remote[id];
+  if (id == BATT_MODEL_NAME && p->model)
+   d->time_format = !strcmp(p->model, "k2_4600mah") ? BATTERY_TIME_BQ_MINUTES : BATTERY_TIME_NATIVE;
+ }
  return p->error[id];
 }
 static int power_supply_get_property(struct power_supply *p, enum power_supply_property id,
@@ -96,9 +105,34 @@ int main(void)
  p->error[POWER_SUPPLY_PROP_CHARGE_COUNTER] = -EIO;
  strcpy(buf, "unchanged");
  assert(charge_counter_show(&d.battery_class, NULL, buf) == -EIO && !strcmp(buf, "unchanged"));
+ for (unsigned id = POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG; id <= POWER_SUPPLY_PROP_TIME_TO_FULL_AVG; id++) {
+  p->model = "k2_4600mah";
+  d.time_format = BATTERY_TIME_UNIDENTIFIED;
+  p->remote[id] = 14;
+  assert(!battery_psy_get_prop(&battery, id, &v) && v.intval == 840);
+  p->remote[id] = 0;
+  assert(!battery_psy_get_prop(&battery, id, &v) && v.intval == 0);
+  p->remote[id] = 65534;
+  assert(!battery_psy_get_prop(&battery, id, &v) && v.intval == 3932040);
+  p->remote[id] = 65535;
+  assert(battery_psy_get_prop(&battery, id, &v) == -ENODATA);
+  p->remote[id] = UINT32_MAX;
+  assert(battery_psy_get_prop(&battery, id, &v) == -ENODATA);
+  p->model = "other-model";
+  d.time_format = BATTERY_TIME_UNIDENTIFIED;
+  p->remote[id] = 65535;
+  assert(!battery_psy_get_prop(&battery, id, &v) && v.intval == 65535);
+  d.time_format = BATTERY_TIME_UNIDENTIFIED;
+  p->error[BATT_MODEL_NAME] = -ETIMEDOUT;
+  assert(battery_psy_get_prop(&battery, id, &v) == -ETIMEDOUT);
+  p->error[BATT_MODEL_NAME] = 0;
+  p->error[id] = -EIO;
+  assert(battery_psy_get_prop(&battery, id, &v) == -EIO);
+  p->error[id] = 0;
+ }
  p->error[POWER_SUPPLY_PROP_CAPACITY] = -ETIMEDOUT;
  assert(battery_psy_get_prop(&battery, POWER_SUPPLY_PROP_CAPACITY, &v) == -ETIMEDOUT);
  assert(battery_psy_get_prop(&battery, PROP_COUNT, &v) == -EINVAL);
- puts("PASS battery: real gauge SOC/model/units, signed temperature, thermal limits, charge-counter class parity including zero and error propagation");
+ puts("PASS battery: real gauge SOC/model/units, signed temperature, thermal limits, charge counter, K2 BQ27z561 time units/sentinel/errors and other-model passthrough");
  return 0;
 }

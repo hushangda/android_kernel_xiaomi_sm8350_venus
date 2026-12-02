@@ -2,6 +2,9 @@
 // Copyright (C) 2018 Western Digital Corporation
 
 #include <linux/err.h>
+#include <linux/of.h>
+#include <scsi/scsi_device.h>
+#include <ufs/ufs_quirks.h>
 #include <linux/string.h>
 #include <linux/bitfield.h>
 #include <linux/unaligned.h>
@@ -637,6 +640,88 @@ static ssize_t dme_qos_notification_store(struct device *dev,
 	return count;
 }
 
+/*
+ * This Venus SK hynix device reports JEDEC bBackgroundOpStatus. The old
+ * proprietary HAGC flag overlaps fWriteBoosterEn on this UFS generation.
+ * Let the existing runtime-PM BKOPS controller own fBackgroundOpsEn.
+ */
+static ssize_t manual_gc_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	u32 status = 0;
+	ssize_t ret;
+
+	down(&hba->host_sem);
+	if (to_hba_priv(hba)->manual_gc_disabled) {
+		ret = sysfs_emit(buf, "disabled\n");
+		goto unlock;
+	}
+	if (!ufshcd_is_user_access_allowed(hba) || !hba->ufs_device_wlun) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	ret = pm_runtime_resume_and_get(&hba->ufs_device_wlun->sdev_gendev);
+	if (ret < 0)
+		goto unlock;
+	ret = ufshcd_query_attr_retry(hba, UPIU_QUERY_OPCODE_READ_ATTR,
+				      QUERY_ATTR_IDN_BKOPS_STATUS, 0, 0, &status);
+	ufshcd_rpm_put_sync(hba);
+	if (ret || status > BKOPS_STATUS_MAX) {
+		ret = ret < 0 ? ret : -EIO;
+		goto unlock;
+	}
+	ret = sysfs_emit(buf, "%s\n", status == BKOPS_STATUS_NO_OP ? "off" : "on");
+unlock:
+	up(&hba->host_sem);
+	return ret;
+}
+
+static ssize_t manual_gc_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct ufs_hba *hba = dev_get_drvdata(dev);
+	struct ufs_hba_priv *priv = to_hba_priv(hba);
+	unsigned int value;
+	ssize_t ret = count;
+
+	if (kstrtouint(buf, 0, &value) || value > 3)
+		return -EINVAL;
+	down(&hba->host_sem);
+	if (!ufshcd_is_user_access_allowed(hba) || !hba->ufs_device_wlun) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
+	switch (value) {
+	case 0:	/* End the manual window without changing automatic maintenance. */
+		atomic64_set(&priv->manual_gc_until, 0);
+		break;
+	case 1:
+		if (priv->manual_gc_disabled)
+			break;
+		ret = pm_runtime_resume_and_get(&hba->ufs_device_wlun->sdev_gendev);
+		if (ret < 0)
+			break;
+		/* vold polls every two seconds. Expire if its collector exits. */
+		atomic64_set(&priv->manual_gc_until, ktime_get_boottime_seconds() + 10);
+		ufshcd_rpm_put_sync(hba);
+		ret = count;
+		break;
+	case 2:
+		priv->manual_gc_disabled = true;
+		atomic64_set(&priv->manual_gc_until, 0);
+		break;
+	case 3:
+		priv->manual_gc_disabled = false;
+		break;
+	}
+unlock:
+	up(&hba->host_sem);
+	return ret;
+}
+static DEVICE_ATTR_RW(manual_gc);
+
 static DEVICE_ATTR_RW(rpm_lvl);
 static DEVICE_ATTR_RO(rpm_target_dev_state);
 static DEVICE_ATTR_RO(rpm_target_link_state);
@@ -656,6 +741,7 @@ static DEVICE_ATTR_RO(device_lvl_exception_id);
 static DEVICE_ATTR_RW(dme_qos_notification);
 
 static struct attribute *ufs_sysfs_ufshcd_attrs[] = {
+	&dev_attr_manual_gc.attr,
 	&dev_attr_rpm_lvl.attr,
 	&dev_attr_rpm_target_dev_state.attr,
 	&dev_attr_rpm_target_link_state.attr,
@@ -676,7 +762,24 @@ static struct attribute *ufs_sysfs_ufshcd_attrs[] = {
 	NULL
 };
 
+static umode_t ufs_sysfs_default_is_visible(struct kobject *kobj,
+					     struct attribute *attr, int index)
+{
+	struct ufs_hba *hba = dev_get_drvdata(kobj_to_dev(kobj));
+
+	if (attr == &dev_attr_manual_gc.attr &&
+	    (!IS_ENABLED(CONFIG_MI_MEMORY_SYSFS) ||
+	     !of_machine_is_compatible("qcom,lahaina-mtp") ||
+	     hba->dev_info.wmanufacturerid != UFS_VENDOR_SKHYNIX ||
+	     !hba->dev_info.model || strcmp(hba->dev_info.model, "HN8T15BZGKX016") ||
+	     !ufshcd_can_autobkops_during_suspend(hba)))
+		return 0;
+
+	return attr->mode;
+}
+
 static const struct attribute_group ufs_sysfs_default_group = {
+	.is_visible = ufs_sysfs_default_is_visible,
 	.attrs = ufs_sysfs_ufshcd_attrs,
 };
 

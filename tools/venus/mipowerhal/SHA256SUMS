@@ -1,0 +1,5 @@
+2b959ef2860f8704f7fb193dc078bafc74862077f259c951975b3deccdb0985d  bin/hw/vendor.xiaomi.aidl.mipowerhal@1.0-service
+7f0b675927911028c78bd0c003e43265ab562a44ebb985f8b915810008bf151b  lib64/vendor.xiaomi.aidl.mipowerhal-V2-ndk.so
+bdc604ed265bb16de63e2666f6756b1369fa44875ac772bbcb7d2cbe7fc62006  lib64/vendor.xiaomi.aidl.mipowerhal@1.0-impl.so
+6f4e992b547161854035c8d338c7564765eec3f30f19600bf8c8e9654c23212f  lib64/power.hal.cachealloc-V1-ndk.so
+cb118e98c74d3454858921123b9b51ba13df9cad7dfa141dd892c453661a4d78  lib64/libc++.so

@@ -75,6 +75,7 @@ struct walt_related_thread_group {
  */
 enum walt_flags {
 	WALT_INIT,
+	WALT_METIS_PERSIST_VIP,
 	MAX_WALT_FLAGS
 };
 

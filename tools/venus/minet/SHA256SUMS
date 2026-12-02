@@ -1,0 +1,6 @@
+51c2d9432d8e49ba596a3fdbe422ffd540c95e9139fd69c512c8e81326584352  bin/minetd
+81b2eb169dfac57f53d8a12c04f16feee0ec3961e60888928a838187e93a017a  bin/hw/vendor.xiaomi.aidl.minet@1.0-service
+1a9af87504911d325208b18e960f4414a68874b268981f32cb050d85cab9bdbf  lib64/vendor.xiaomi.aidl.minet-V1-ndk.so
+e3419ec3e9729c4e5fb00aba901398d0779ae5ac75b7b5271f82dfdfb563e026  lib64/vendor.xiaomi.aidl.miwill-V1-ndk.so
+f77b2749aac3e575ec64eecef133f33bff16582586615ed36081971cca3d6497  lib64/vendor.qti.sla.service-V1-ndk.so
+cb118e98c74d3454858921123b9b51ba13df9cad7dfa141dd892c453661a4d78  lib64/libc++.so

@@ -643,6 +643,17 @@ struct adreno_drawobj_profile_entry {
 #define ADRENO_DRAWOBJ_PROFILE_COUNT \
 	(PAGE_SIZE / sizeof(struct adreno_drawobj_profile_entry))
 
+static inline size_t adreno_profile_buffer_size(struct adreno_device *adreno_dev)
+{
+	/* A660 uses two entries per ring queue slot. Slots stay pinned across
+	 * preemption until the corresponding command retires.
+	 */
+	if (ADRENO_GPUREV(adreno_dev) == ADRENO_REV_A660)
+		return 2 * KGSL_PRIORITY_MAX_RB_LEVELS * ADRENO_DISPATCH_DRAWQUEUE_SIZE *
+			sizeof(struct adreno_drawobj_profile_entry);
+	return PAGE_SIZE;
+}
+
 #define ADRENO_DRAWOBJ_PROFILE_OFFSET(_index, _member) \
 	 ((_index) * sizeof(struct adreno_drawobj_profile_entry) \
 	  + offsetof(struct adreno_drawobj_profile_entry, _member))

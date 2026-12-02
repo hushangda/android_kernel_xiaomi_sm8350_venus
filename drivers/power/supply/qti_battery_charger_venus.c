@@ -386,6 +386,12 @@ struct psy_state {
 	u32			opcode_set;
 };
 
+enum battery_time_format {
+	BATTERY_TIME_UNIDENTIFIED,
+	BATTERY_TIME_NATIVE,
+	BATTERY_TIME_BQ_MINUTES,
+};
+
 struct battery_chg_dev {
 #if defined(CONFIG_BQ_FUEL_GAUGE)
 	struct mutex temp_lock;
@@ -416,6 +422,7 @@ struct battery_chg_dev {
 	bool				block_tx;
 	bool				ship_mode_en;
 	bool				debug_battery_detected;
+	enum battery_time_format	time_format;
 	bool				wls_fw_update_reqd;
 	u32				wls_fw_version;
 	u16				wls_fw_crc;
@@ -838,6 +845,8 @@ static void battery_chg_state_cb(void *priv, enum pmic_glink_state state)
 	atomic_set(&bcdev->state, state);
 	if (state == PMIC_GLINK_STATE_UP)
 		battery_chg_queue_work(bcdev, &bcdev->subsys_up_work);
+	else
+		WRITE_ONCE(bcdev->time_format, BATTERY_TIME_UNIDENTIFIED);
 }
 
 /**
@@ -942,6 +951,10 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		/* Handle model response uniquely as it's a string */
 		if (pst->model && len == sizeof(*model_resp_msg)) {
 			memcpy(pst->model, model_resp_msg->model, MAX_STR_LEN);
+			if (!strncmp(model_resp_msg->model, "k2_4600mah", MAX_STR_LEN))
+				WRITE_ONCE(bcdev->time_format, BATTERY_TIME_BQ_MINUTES);
+			else
+				WRITE_ONCE(bcdev->time_format, BATTERY_TIME_NATIVE);
 			ack_set = true;
 			bcdev->debug_battery_detected = !strcmp(pst->model,
 					MODEL_DEBUG_BOARD);
@@ -1614,6 +1627,8 @@ static int battery_psy_get_prop(struct power_supply *psy,
 {
 	struct battery_chg_dev *bcdev = power_supply_get_drvdata(psy);
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
+	enum battery_time_format format;
+	u32 raw;
 	int prop_id, rc;
 
 	pval->intval = -ENODATA;
@@ -1633,6 +1648,26 @@ static int battery_psy_get_prop(struct power_supply *psy,
 		pval->intval = pst->prop[prop_id] / 100;
 		if ((unsigned int)bcdev->fake_soc <= 100)
 			pval->intval = bcdev->fake_soc;
+		break;
+	case POWER_SUPPLY_PROP_TIME_TO_EMPTY_AVG:
+	case POWER_SUPPLY_PROP_TIME_TO_FULL_AVG:
+		format = READ_ONCE(bcdev->time_format);
+		if (format == BATTERY_TIME_UNIDENTIFIED) {
+			rc = read_property_id(bcdev, pst, BATT_MODEL_NAME);
+			if (rc < 0)
+				return rc;
+			format = READ_ONCE(bcdev->time_format);
+			if (format == BATTERY_TIME_UNIDENTIFIED)
+				return -ENODATA;
+		}
+		raw = pst->prop[prop_id];
+		if (format == BATTERY_TIME_BQ_MINUTES) {
+			/* K2 BQ27z561 returns minutes, or 0xffff when unavailable. */
+			if (raw >= U16_MAX)
+				return -ENODATA;
+			raw *= 60;
+		}
+		pval->intval = raw;
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
 		pval->intval = (int)pst->prop[prop_id] / 10;

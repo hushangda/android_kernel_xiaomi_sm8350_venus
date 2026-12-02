@@ -68,6 +68,9 @@ struct adreno_dispatch_job {
  * @idle_gate: Gate to wait on for dispatcher to idle
  */
 struct adreno_dispatcher {
+	struct delayed_work period_flush;
+	struct list_head period_bins;
+	u64 period_complete_ns;
 	struct mutex mutex;
 	unsigned long priv;
 	struct timer_list timer;

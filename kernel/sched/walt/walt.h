@@ -1025,6 +1025,11 @@ static inline bool walt_flag_test(struct task_struct *p, enum walt_flags feature
 #define WALT_NOT_MVP		-1
 
 #define is_mvp(wts) (wts->mvp_prio != WALT_NOT_MVP)
+#ifdef CONFIG_XIAOMI_METIS_PERSIST_VIP
+void metis_persist_task_dead(struct task_struct *p);
+#else
+static inline void metis_persist_task_dead(struct task_struct *p) { }
+#endif
 void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p);
 void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p);
 void walt_cfs_tick(struct rq *rq);

@@ -28,6 +28,7 @@
 #include "adreno_iommu.h"
 #include "adreno_trace.h"
 #include "kgsl_bus.h"
+#include "kgsl_powerinsight.h"
 #include "kgsl_trace.h"
 #include "kgsl_util.h"
 
@@ -1596,6 +1597,7 @@ static int adreno_bind(struct device *dev)
 	struct platform_device *pdev = to_platform_device(dev);
 	const struct adreno_gpu_core *gpucore;
 	u32 chipid;
+	int ret;
 
 	if (adreno_is_gpu_disabled(pdev)) {
 		dev_err(&pdev->dev, "adreno: GPU is disabled on this device\n");
@@ -1606,7 +1608,10 @@ static int adreno_bind(struct device *dev)
 	if (IS_ERR(gpucore))
 		return PTR_ERR(gpucore);
 
-	return gpucore->gpudev->probe(pdev, chipid, gpucore);
+	ret = gpucore->gpudev->probe(pdev, chipid, gpucore);
+	if (!ret)
+		kgsl_powerinsight_bind(dev);
+	return ret;
 }
 
 static void _adreno_free_memories(struct adreno_device *adreno_dev)
@@ -1637,6 +1642,8 @@ static void adreno_unbind(struct device *dev)
 
 	adreno_dev = ADRENO_DEVICE(device);
 	gpudev = ADRENO_GPU_DEVICE(adreno_dev);
+
+	kgsl_powerinsight_unbind(dev);
 
 	if (gpudev->remove != NULL)
 		gpudev->remove(adreno_dev);
@@ -1858,7 +1865,7 @@ static int adreno_init(struct kgsl_device *device)
 			priv |= KGSL_MEMDESC_PRIVILEGED;
 
 		adreno_dev->profile_buffer =
-			kgsl_allocate_global(device, PAGE_SIZE, 0, 0, priv,
+			kgsl_allocate_global(device, adreno_profile_buffer_size(adreno_dev), 0, 0, priv,
 				"alwayson");
 
 		adreno_dev->profile_index = 0;

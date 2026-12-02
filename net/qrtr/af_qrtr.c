@@ -12,6 +12,9 @@
 
 #include <net/sock.h>
 
+#include <linux/venus_modem_wake.h>
+#include <uapi/linux/venus_powerinsight.h>
+
 #include "qrtr.h"
 
 #define QRTR_PROTO_VER_1 1
@@ -428,7 +431,7 @@ static void qrtr_node_assign(struct qrtr_node *node, unsigned int nid)
  *
  * Return: 0 on success; negative error code on failure
  */
-int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
+static int qrtr_post(struct qrtr_endpoint *ep, const void *data, size_t len, u64 wake_ns)
 {
 	struct qrtr_node *node = ep->node;
 	const struct qrtr_hdr_v1 *v1;
@@ -508,6 +511,27 @@ int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
 	    cb->type != QRTR_TYPE_RESUME_TX)
 		goto err;
 
+#ifdef CONFIG_VENUS_POWERINSIGHT_MODEM
+	if (wake_ns) {
+		struct powerinsight_modem_event event = {
+			.src_node = cb->src_node, .src_port = cb->src_port,
+			.dst_node = cb->dst_node, .dst_port = cb->dst_port,
+			.timestamp_ns = wake_ns,
+		};
+		__le64 preview = 0;
+		u64 value;
+
+		memcpy(&preview, data + hdrlen, min(size, sizeof(preview)));
+		value = le64_to_cpu(preview);
+		event.payload_low = lower_32_bits(value);
+		event.payload_high = upper_32_bits(value);
+		event.service_id = qrtr_wake_service_id(cb->src_node, cb->src_port);
+		if (event.service_id < 0)
+			event.service_id = qrtr_wake_service_id(cb->dst_node, cb->dst_port);
+		venus_modem_wake_record(&event);
+	}
+#endif
+
 	skb_put_data(skb, data + hdrlen, size);
 
 	qrtr_node_assign(node, cb->src_node);
@@ -542,7 +566,19 @@ err:
 	return -EINVAL;
 
 }
+int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len)
+{
+	return qrtr_post(ep, data, len, 0);
+}
 EXPORT_SYMBOL_GPL(qrtr_endpoint_post);
+
+#ifdef CONFIG_VENUS_POWERINSIGHT_MODEM
+int qrtr_endpoint_post_modem_wake(struct qrtr_endpoint *ep, const void *data,
+				  size_t len, u64 wake_ns)
+{
+	return qrtr_post(ep, data, len, wake_ns);
+}
+#endif
 
 /**
  * qrtr_alloc_ctrl_packet() - allocate control packet skb

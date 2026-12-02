@@ -53,6 +53,7 @@ static void adreno_get_submit_time(struct adreno_device *adreno_dev,
 	local_irq_save(flags);
 
 	time->ticks = gpudev->read_alwayson(adreno_dev);
+	time->raw_ns = ktime_get_raw_ns();
 
 	/* Trace the GPU time to create a mapping to ftrace time */
 	trace_adreno_cmdbatch_sync(context->id, context->priority,
@@ -828,6 +829,15 @@ static inline int _get_alwayson_counter(struct adreno_device *adreno_dev,
 	return (unsigned int)(p - cmds);
 }
 
+/* The context counter stops when the ring is preempted. */
+static unsigned int a660_read_context_ticks(struct adreno_device *adreno_dev,
+		unsigned int *cmds, u64 gpuaddr)
+{
+	cmds[0] = cp_type7_packet(CP_REG_TO_MEM, 3);
+	cmds[1] = A6XX_CP_ALWAYS_ON_CONTEXT_LO | BIT(30) | (2 << 18);
+	return 2 + cp_gpuaddr(adreno_dev, cmds + 2, gpuaddr);
+}
+
 /* This is the maximum possible size for 64 bit targets */
 #define PROFILE_IB_DWORDS 4
 #define PROFILE_IB_SLOTS (PAGE_SIZE / (PROFILE_IB_DWORDS << 2))
@@ -980,6 +990,8 @@ int adreno_ringbuffer_submitcmd(struct adreno_device *adreno_dev,
 
 	if (test_bit(CMDOBJ_PROFILE, &cmdobj->priv)) {
 		kernel_profiling = true;
+		if (test_bit(CMDOBJ_WORK_PERIOD, &cmdobj->priv))
+			dwords += 8;
 		dwords += 6;
 		if (!ADRENO_LEGACY_PM4(adreno_dev))
 			dwords += 2;
@@ -1012,6 +1024,11 @@ int adreno_ringbuffer_submitcmd(struct adreno_device *adreno_dev,
 			adreno_dev->profile_buffer->gpuaddr +
 			ADRENO_DRAWOBJ_PROFILE_OFFSET(cmdobj->profile_index,
 				started));
+		if (test_bit(CMDOBJ_WORK_PERIOD, &cmdobj->priv))
+			cmds += a660_read_context_ticks(adreno_dev, cmds,
+				adreno_dev->profile_buffer->gpuaddr +
+				ADRENO_DRAWOBJ_PROFILE_OFFSET(cmdobj->profile_index + 1,
+					started));
 	}
 
 	/*
@@ -1068,6 +1085,11 @@ int adreno_ringbuffer_submitcmd(struct adreno_device *adreno_dev,
 			adreno_dev->profile_buffer->gpuaddr +
 			ADRENO_DRAWOBJ_PROFILE_OFFSET(cmdobj->profile_index,
 				retired));
+		if (test_bit(CMDOBJ_WORK_PERIOD, &cmdobj->priv))
+			cmds += a660_read_context_ticks(adreno_dev, cmds,
+				adreno_dev->profile_buffer->gpuaddr +
+				ADRENO_DRAWOBJ_PROFILE_OFFSET(cmdobj->profile_index + 1,
+					retired));
 	}
 
 	/*

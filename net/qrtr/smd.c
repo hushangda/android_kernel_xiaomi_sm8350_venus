@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/skbuff.h>
 #include <linux/rpmsg.h>
+#include <linux/venus_modem_wake.h>
 
 #include "qrtr.h"
 
@@ -26,7 +27,12 @@ static int qcom_smd_qrtr_callback(struct rpmsg_device *rpdev,
 	if (!qdev)
 		return -EAGAIN;
 
+#ifdef CONFIG_VENUS_POWERINSIGHT_MODEM
+	rc = qrtr_endpoint_post_modem_wake(&qdev->ep, data, len,
+					  venus_glink_modem_wake_time(rpdev->ept));
+#else
 	rc = qrtr_endpoint_post(&qdev->ep, data, len);
+#endif
 	if (rc == -EINVAL) {
 		dev_err(qdev->dev, "invalid ipcrouter packet\n");
 		/* return 0 to let smd drop the packet */

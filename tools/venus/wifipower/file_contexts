@@ -1,0 +1,2 @@
+/(vendor|system/vendor)/bin/mipower_hal u:object_r:venus_wifi_powerd_exec:s0
+/dev/socket/power_hal_socket u:object_r:venus_wifi_power_socket:s0

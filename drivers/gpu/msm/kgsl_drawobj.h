@@ -82,6 +82,7 @@ struct kgsl_drawobj_cmd {
 	uint64_t profiling_buffer_gpuaddr;
 	unsigned int profile_index;
 	uint64_t submit_ticks;
+	u64 submit_raw_ns;
 };
 
 /**
@@ -198,6 +199,7 @@ enum kgsl_drawobj_cmd_priv {
 	CMDOBJ_WFI,
 	CMDOBJ_PROFILE,
 	CMDOBJ_FAULT,
+	CMDOBJ_WORK_PERIOD,
 };
 
 struct kgsl_ibdesc;

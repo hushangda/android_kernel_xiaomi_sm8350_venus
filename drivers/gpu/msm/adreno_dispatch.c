@@ -9,6 +9,7 @@
 #include "adreno.h"
 #include "adreno_sysfs.h"
 #include "adreno_trace.h"
+#include "adreno_work_period.h"
 #include "kgsl_gmu_core.h"
 #include "kgsl_timeline.h"
 
@@ -613,10 +614,19 @@ static int sendcmd(struct adreno_device *adreno_dev,
 
 	if (test_bit(ADRENO_DEVICE_DRAWOBJ_PROFILE, &adreno_dev->priv)) {
 		set_bit(CMDOBJ_PROFILE, &cmdobj->priv);
-		cmdobj->profile_index = adreno_dev->profile_index;
-		adreno_dev->profile_index =
-			(adreno_dev->profile_index + 1) %
-			ADRENO_DRAWOBJ_PROFILE_COUNT;
+		if (ADRENO_GPUREV(adreno_dev) == ADRENO_REV_A660) {
+			cmdobj->profile_index = 2 * (drawctxt->rb->id *
+				ADRENO_DISPATCH_DRAWQUEUE_SIZE + dispatch_q->tail);
+			assign_bit(CMDOBJ_WORK_PERIOD, &cmdobj->priv,
+				adreno_work_period_enabled() &&
+				!(context->flags & KGSL_CONTEXT_SECURE) &&
+				!test_bit(CMDOBJ_SKIP, &cmdobj->priv) &&
+				!cmdobj->fault_recovery);
+		} else {
+			cmdobj->profile_index = adreno_dev->profile_index;
+			adreno_dev->profile_index = (adreno_dev->profile_index + 1) %
+				ADRENO_DRAWOBJ_PROFILE_COUNT;
+		}
 	}
 
 	ret = adreno_ringbuffer_submitcmd(adreno_dev, cmdobj, &time);
@@ -711,6 +721,7 @@ static int sendcmd(struct adreno_device *adreno_dev,
 	mutex_unlock(&device->mutex);
 
 	cmdobj->submit_ticks = time.ticks;
+	cmdobj->submit_raw_ns = time.raw_ns;
 
 	dispatch_q->cmd_q[dispatch_q->tail] = cmdobj;
 	dispatch_q->tail = (dispatch_q->tail + 1) %
@@ -2346,6 +2357,15 @@ static void retire_cmdobj(struct adreno_device *adreno_dev,
 	if (test_bit(CMDOBJ_PROFILE, &cmdobj->priv))
 		cmdobj_profile_ticks(adreno_dev, cmdobj, &start, &end);
 
+	if (test_bit(CMDOBJ_WORK_PERIOD, &cmdobj->priv) && !cmdobj->fault_recovery) {
+		struct adreno_drawobj_profile_entry *entries =
+			adreno_dev->profile_buffer->hostptr;
+		struct adreno_drawobj_profile_entry *ctx = &entries[cmdobj->profile_index + 1];
+
+		adreno_work_period_record(adreno_dev, cmdobj, start, end,
+			READ_ONCE(ctx->retired) - READ_ONCE(ctx->started));
+	}
+
 	info.inflight = (int)dispatcher->inflight;
 	info.rb_id = rb->id;
 	info.wptr = rb->wptr;
@@ -2837,6 +2857,7 @@ void adreno_dispatcher_close(struct adreno_device *adreno_dev)
 
 	mutex_unlock(&dispatcher->mutex);
 
+	adreno_work_period_close(dispatcher);
 	kobject_put(&dispatcher->kobj);
 
 	kmem_cache_destroy(jobs_cache);
@@ -3002,6 +3023,7 @@ int adreno_dispatcher_init(struct adreno_device *adreno_dev)
 	WARN_ON(sysfs_create_files(&device->dev->kobj, _preempt_attr_list));
 
 	mutex_init(&dispatcher->mutex);
+	adreno_work_period_init(dispatcher);
 
 	timer_setup(&dispatcher->timer, adreno_dispatcher_timer, 0);
 

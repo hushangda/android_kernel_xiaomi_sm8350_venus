@@ -2407,6 +2407,7 @@ static inline void __sched_fork_init(struct task_struct *p)
 {
 	struct walt_task_struct *wts = task_walt(p);
 
+	walt_flag_set(p, WALT_METIS_PERSIST_VIP, false);
 	wts->last_sleep_ts	= 0;
 	wts->wake_up_idle	= false;
 	wts->boost		= 0;
@@ -2487,6 +2488,7 @@ static void walt_task_dead(struct task_struct *p)
 {
 	struct walt_task_struct *wts = task_walt(p);
 
+	metis_persist_task_dead(p);
 	sched_set_group_id(p, 0);
 
 	if (wts->low_latency & WALT_LOW_LATENCY_PIPELINE)

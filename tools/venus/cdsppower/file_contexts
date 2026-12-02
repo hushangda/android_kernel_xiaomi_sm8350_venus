@@ -1,0 +1,2 @@
+/(vendor|system/vendor)/bin/venus_cdsp_power u:object_r:venus_cdsp_power_exec:s0
+/dev/venus_cdsp_stats u:object_r:venus_cdsp_stats_device:s0

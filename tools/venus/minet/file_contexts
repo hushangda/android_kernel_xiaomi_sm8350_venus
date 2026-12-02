@@ -1,0 +1,3 @@
+/(vendor|system/vendor)/bin/minetd u:object_r:minetd_exec:s0
+/(vendor|system/vendor)/bin/hw/vendor\.xiaomi\.aidl\.minet@1\.0-service u:object_r:hal_minetaidlservice_default_exec:s0
+/dev/socket/minetd u:object_r:minetd_socket:s0

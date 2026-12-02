@@ -1,0 +1,22 @@
+service minetd /vendor/bin/minetd
+    class main
+    user root
+    group system
+    capabilities NET_ADMIN
+    socket minetd stream 0660 root system
+    disabled
+
+service vendor.xiaomi.aidl.minet /vendor/bin/hw/vendor.xiaomi.aidl.minet@1.0-service
+    class hal
+    user root
+    group system
+    capabilities
+    disabled
+
+on property:sys.network.vendor_mainline.enable=1
+    start minetd
+    start vendor.xiaomi.aidl.minet
+
+on property:sys.network.vendor_mainline.enable=0
+    stop vendor.xiaomi.aidl.minet
+    stop minetd

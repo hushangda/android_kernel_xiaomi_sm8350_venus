@@ -57,6 +57,7 @@ struct qrtr_lookup {
 };
 
 struct qrtr_server {
+	struct rcu_head rcu;
 	unsigned int service;
 	unsigned int instance;
 
@@ -67,6 +68,7 @@ struct qrtr_server {
 };
 
 struct qrtr_node {
+	struct rcu_head rcu;
 	unsigned int id;
 	struct xarray servers;
 	u32 server_count;
@@ -88,6 +90,26 @@ struct qrtr_node {
 #define QRTR_NS_MAX_NODES   512
 
 static u16 node_count;
+
+#ifdef CONFIG_VENUS_POWERINSIGHT_MODEM
+/* Called in GLINK IRQ context. A lookup must never create a QRTR node. */
+int qrtr_wake_service_id(u32 node_id, u32 port)
+{
+	struct qrtr_server *srv;
+	struct qrtr_node *node;
+	int id = -1;
+
+	rcu_read_lock();
+	node = xa_load(&nodes, node_id);
+	if (node) {
+		srv = xa_load(&node->servers, port);
+		if (srv)
+			id = srv->service;
+	}
+	rcu_read_unlock();
+	return id;
+}
+#endif
 
 static struct qrtr_node *node_get(unsigned int node_id)
 {
@@ -284,7 +306,7 @@ static struct qrtr_server *server_add(unsigned int service,
 			       srv->service, srv->instance, xa_err(old));
 			goto err;
 		} else {
-			kfree(old);
+			kfree_rcu(old, rcu);
 		}
 	} else {
 		node->server_count++;
@@ -327,7 +349,7 @@ static int server_del(struct qrtr_node *node, unsigned int port, bool bcast)
 		lookup_notify(&lookup->sq, srv, false);
 	}
 
-	kfree(srv);
+	kfree_rcu(srv, rcu);
 	node->server_count--;
 
 	return 0;
@@ -422,7 +444,7 @@ static int ctrl_cmd_bye(struct sockaddr_qrtr *from)
 
 delete_node:
 	xa_erase(&nodes, from->sq_node);
-	kfree(node);
+	kfree_rcu(node, rcu);
 	node_count--;
 
 	return ret;

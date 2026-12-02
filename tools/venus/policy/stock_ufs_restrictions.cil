@@ -1,0 +1,7 @@
+; The installed Venus ODM binary and ROM CIL disagree on UFS permissions.
+; Keep exactly the installed permissions when Android compiles the split CIL.
+(deny init sysfs_venus_ufs_health (dir (read setattr open search)))
+(deny vendor_init sysfs_venus_ufs_health (dir (setattr)))
+(deny sysfs_venus_ufs_health self (filesystem (associate)))
+(deny vold sysfs_venus_ufs_health (dir (ioctl read lock open watch watch_reads search)))
+(deny vold sysfs_venus_ufs_health (lnk_file (ioctl read getattr lock map open watch watch_reads)))

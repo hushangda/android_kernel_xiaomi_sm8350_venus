@@ -1,0 +1,17 @@
+<manifest version="1.0" type="device">
+    <hal format="aidl">
+        <name>vendor.xiaomi.aidl.minet</name>
+        <version>1</version>
+        <fqname>IMiNetAIDLService/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.xiaomi.aidl.miwill</name>
+        <version>1</version>
+        <fqname>IMiwillAIDLService/default</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.qti.sla.service</name>
+        <version>1</version>
+        <fqname>ISlaAIDLService/default</fqname>
+    </hal>
+</manifest>

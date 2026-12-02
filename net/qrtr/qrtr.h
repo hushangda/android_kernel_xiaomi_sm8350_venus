@@ -29,6 +29,12 @@ void qrtr_endpoint_unregister(struct qrtr_endpoint *ep);
 
 int qrtr_endpoint_post(struct qrtr_endpoint *ep, const void *data, size_t len);
 
+#ifdef CONFIG_VENUS_POWERINSIGHT_MODEM
+int qrtr_endpoint_post_modem_wake(struct qrtr_endpoint *ep, const void *data,
+				 size_t len, u64 wake_ns);
+int qrtr_wake_service_id(u32 node_id, u32 port);
+#endif
+
 int qrtr_ns_init(void);
 
 void qrtr_ns_remove(void);

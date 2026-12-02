@@ -6347,8 +6347,13 @@ static inline int ufshcd_get_bkops_status(struct ufs_hba *hba, u32 *status)
 int ufshcd_bkops_ctrl(struct ufs_hba *hba)
 {
 	enum bkops_status status = hba->urgent_bkops_lvl;
+	s64 until = atomic64_read(&to_hba_priv(hba)->manual_gc_until);
 	u32 curr_status = 0;
 	int err;
+
+	/* A userspace maintenance request can lower, but never raise, urgency. */
+	if (until && ktime_get_boottime_seconds() < until)
+		status = min(status, BKOPS_STATUS_NON_CRITICAL);
 
 	err = ufshcd_get_bkops_status(hba, &curr_status);
 	if (err) {

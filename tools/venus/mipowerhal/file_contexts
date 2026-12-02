@@ -1,0 +1,2 @@
+/(vendor|system/vendor)/bin/hw/vendor\.xiaomi\.aidl\.mipowerhal@1\.0-service u:object_r:hal_mipowerservice_default_exec:s0
+/dev/powerinsight u:object_r:powerinsight_device:s0
