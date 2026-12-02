@@ -28,10 +28,12 @@
     "remote": "https://github.com/hushangda/android_kernel_xiaomi_sm8350_venus-6.18.65.git",
     "branch": "venus-6.18.65",
     "source_kernelversion": "6.18.65",
-    "commit": "63c7d361476740b96a503153244c96f1080ec0c3",
+    "commit": "f100edf8b37c2a2c3067dab03e98cae99ce34bc8",
     "kernel_code_commit": "3a750be8a81a4c3809d6e23e3d7809ffaf09108f",
     "build_profile_commit": "8476e3fe3335897d9bad899e349677c7b28769b9",
-    "build_logging_commit": "63c7d361476740b96a503153244c96f1080ec0c3"
+    "build_logging_commit": "63c7d361476740b96a503153244c96f1080ec0c3",
+    "verified_image_source_commit": "f100edf8b37c2a2c3067dab03e98cae99ce34bc8",
+    "note": "The verified default Image.gz was built from this clean source commit. Later commits in this branch only refine provenance documentation and do not alter kernel source, build scripts, or the verified build configuration."
   },
   "historical_exact_device_build": {
     "output_dir": "/home/abc/WORK/venus-node-repair/round2/kernel-out",
@@ -77,10 +79,11 @@
       "CONFIG_KSU": "m"
     },
     "device_flash_performed": false,
-    "source_commit": "63c7d361476740b96a503153244c96f1080ec0c3",
+    "source_commit": "f100edf8b37c2a2c3067dab03e98cae99ce34bc8",
     "source_worktree": "clean",
     "build_log": "/home/abc/WORK/android_kernel_xiaomi_sm8350_venus-6.18.65-rom-compat-out/build.log",
     "build_summary_log": "/home/abc/WORK/android_kernel_xiaomi_sm8350_venus-6.18.65-rom-compat-out/build-final.log",
-    "modules_order_entries": 112
+    "modules_order_entries": 112,
+    "repository_tip_at_verification": "f100edf8b37c2a2c3067dab03e98cae99ce34bc8"
   }
 }
