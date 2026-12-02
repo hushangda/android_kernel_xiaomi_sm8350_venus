@@ -69,6 +69,7 @@
 #include <linux/wait_api.h>
 #include <linux/workqueue_api.h>
 #include <linux/livepatch_sched.h>
+#include <linux/xr_qos_native.h>
 
 #ifdef CONFIG_PREEMPT_DYNAMIC
 # ifdef CONFIG_GENERIC_IRQ_ENTRY
@@ -1731,6 +1732,14 @@ uclamp_tg_restrict(struct task_struct *p, enum uclamp_id clamp_id)
 {
 	/* Copy by value as we could modify it */
 	struct uclamp_se uc_req = p->uclamp_req[clamp_id];
+#ifdef CONFIG_XIAOMI_XR_QOS_NATIVE
+	if (clamp_id == UCLAMP_MIN && READ_ONCE(p->xr_qos_util_min)) {
+		unsigned int floor = READ_ONCE(p->xr_qos_util_min);
+
+		floor = min_t(unsigned int, floor, p->uclamp_req[UCLAMP_MAX].value);
+		uclamp_se_set(&uc_req, max_t(unsigned int, uc_req.value, floor), false);
+	}
+#endif
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 	unsigned int tg_min, tg_max, value;
 
@@ -2004,6 +2013,51 @@ uclamp_update_active(struct task_struct *p)
 
 	task_rq_unlock(rq, p, &rf);
 }
+
+#ifdef CONFIG_XIAOMI_XR_QOS_NATIVE
+/*
+ * Independent performance floor. It cannot modify scheduling class, nice,
+ * affinity, task/cgroup maximum, RT bandwidth or the user's clamp request.
+ * Lock the same rq and pi_lock as the native uclamp update path.
+ */
+int xr_qos_native_set(struct task_struct *p, u32 qos, bool unprivileged)
+{
+	struct rq_flags rf;
+	struct rq *rq;
+	unsigned int level = qos & 0xf, type = (qos >> 4) & 3;
+	unsigned int floor;
+	int ret = 0;
+
+	if (qos & ~0xffU || type == 3 || level > 10 ||
+	    (level && level < 3) || (level == 6 && type != 2) ||
+	    (level >= 7 && !type))
+		return -EINVAL;
+	/* Bounded utilization hint rather than silently promoting apps to RT. */
+	floor = level ? level * 64 : 0;
+	floor = min(floor, unprivileged ? 512U : 640U);
+	if (floor)
+		sched_uclamp_enable();
+	rq = task_rq_lock(p, &rf);
+	if (p->flags & (PF_EXITING | PF_KTHREAD)) {
+		ret = -ESRCH;
+	} else if (unprivileged && !uid_eq(current_euid(), task_uid(p))) {
+		ret = -EPERM;
+	} else {
+		WRITE_ONCE(p->xr_qos_request, level ? qos : 0);
+		WRITE_ONCE(p->xr_qos_util_min, floor);
+		uclamp_rq_reinc_id(rq, p, UCLAMP_MIN);
+		if (task_on_rq_queued(p))
+			resched_curr(rq);
+	}
+	task_rq_unlock(rq, p, &rf);
+	return ret;
+}
+
+u32 xr_qos_native_get(struct task_struct *p)
+{
+	return READ_ONCE(p->xr_qos_request) & 0xf;
+}
+#endif
 
 #ifdef CONFIG_UCLAMP_TASK_GROUP
 static inline void
@@ -8927,7 +8981,7 @@ const char *preempt_model_str(void)
 		if (IS_ENABLED(CONFIG_PREEMPT_DYNAMIC)) {
 			seq_buf_printf(&s, "(%s)%s",
 				       preempt_dynamic_mode >= 0 ?
-				       preempt_modes[preempt_dynamic_mode] : "undef",
+				       preempt_modes[clamp_t(int, preempt_dynamic_mode, 0, ARRAY_SIZE(preempt_modes) - 2)] : "undef",
 				       brace ? "}" : "");
 			return seq_buf_str(&s);
 		}

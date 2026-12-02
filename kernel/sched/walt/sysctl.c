@@ -78,6 +78,7 @@ unsigned int sysctl_sched_hyst_min_coloc_ns = 80000000;
 unsigned int sysctl_sched_asymcap_boost;
 unsigned int sysctl_sched_long_running_rt_task_ms;
 unsigned int sysctl_sched_idle_enough = SCHED_IDLE_ENOUGH_DEFAULT;
+unsigned int sysctl_sched_prefer_spread __read_mostly;
 unsigned int sysctl_sched_cluster_util_thres_pct = SCHED_CLUSTER_UTIL_THRES_PCT_DEFAULT;
 unsigned int sysctl_sched_idle_enough_clust[MAX_CLUSTERS];
 unsigned int sysctl_sched_cluster_util_thres_pct_clust[MAX_CLUSTERS];
@@ -1394,6 +1395,15 @@ static const struct ctl_table walt_table[] = {
 		.extra2		= SYSCTL_INT_MAX,
 	},
 	{
+		.procname	= "sched_prefer_spread",
+		.data		= &sysctl_sched_prefer_spread,
+		.maxlen		= sizeof(unsigned int),
+		.mode		= 0644,
+		.proc_handler	= proc_douintvec_minmax,
+		.extra1		= SYSCTL_ZERO,
+		.extra2		= &four,
+	},
+	{
 		.procname	= "sched_idle_enough",
 		.data		= &sysctl_sched_idle_enough,
 		.maxlen		= sizeof(unsigned int),
@@ -1580,6 +1590,7 @@ static const char * const walt_legacy_sysctl_names[] = {
 	"walt_rtg_cfs_boost_prio",
 	"walt_low_latency_task_threshold",
 	"sched_force_lb_enable",
+	"sched_prefer_spread",
 	"sched_sync_hint_enable",
 	"sched_lib_name",
 	"sched_lib_mask_force",

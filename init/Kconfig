@@ -2350,3 +2350,31 @@ config ARCH_HAS_SYSCALL_WRAPPER
 	def_bool n
 
 source "init/Kconfig.gki"
+
+config XIAOMI_BOOTMONITOR
+	bool "Xiaomi native boot stage recorder"
+	depends on PROC_FS
+	default n
+	help
+	  Record real userspace boot stage timestamps in a bounded ring.
+	  Expose /proc/bootprof and /proc/boot_monitor. Diagnostic only;
+	  never reboot or kill a process on a timeout.
+
+config XIAOMI_MIMON
+	bool "Xiaomi native CPU load event monitor"
+	depends on SYSFS && NET && SMP
+	default n
+	help
+	  Implement the ROM xm_mimon generic netlink protocol using real
+	  CPU and process CPU-time accounting. Process overuse reporting
+	  remains opt-in; no kernel-side task freezing or priority changes.
+
+config XIAOMI_XR_QOS_NATIVE
+	bool "Xiaomi explicit XR QoS native scheduler hints"
+	depends on UCLAMP_TASK && SCHED_WALT
+	default n
+	help
+	  Provide libxqos explicit task/process QoS ioctls through a bounded
+	  utilization floor, preserving native task and cgroup constraints.
+	  Does not implement vendor RT/VIP dependency donation or async Binder
+	  donation. No real-time scheduler privilege is granted by the device.

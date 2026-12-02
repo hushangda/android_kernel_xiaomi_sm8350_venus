@@ -949,6 +949,11 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 	tsk->wake_q.next = NULL;
 	tsk->worker_private = NULL;
 	tsk->dmabuf_info = NULL;
+#ifdef CONFIG_XIAOMI_XR_QOS_NATIVE
+	/* No application performance hint or privilege is inherited. */
+	tsk->xr_qos_request = 0;
+	tsk->xr_qos_util_min = 0;
+#endif
 
 	kcov_task_init(tsk);
 	kmsan_task_create(tsk);

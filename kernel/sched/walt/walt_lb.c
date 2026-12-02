@@ -841,6 +841,7 @@ static void walt_newidle_balance(struct rq *this_rq,
 	int order_index;
 	int busy_cpu = -1;
 	bool enough_idle = (this_rq->avg_idle > NEWIDLE_BALANCE_THRESHOLD);
+	bool spread = walt_prefer_spread(this_cpu, true);
 	bool help_min_cap = false;
 	int first_idle;
 	int has_misfit = 0;
@@ -922,7 +923,7 @@ static void walt_newidle_balance(struct rq *this_rq,
 		 *   Big should help small ONLY is mifit is present.
 		 *   Same capacity cpus should help each other
 		 */
-		if (!enough_idle &&
+		if (!enough_idle && !spread &&
 			(walt_cpu_capacity(this_cpu) < walt_cpu_capacity(busy_cpu) ||
 			(walt_cpu_capacity(this_cpu) > walt_cpu_capacity(busy_cpu) && !has_misfit)))
 			continue;

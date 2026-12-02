@@ -252,6 +252,7 @@ extern unsigned int __read_mostly sched_load_granule;
 #define SCHED_CLUSTER_UTIL_THRES_PCT_DEFAULT 40
 
 extern unsigned int sysctl_sched_idle_enough_clust[MAX_CLUSTERS];
+extern unsigned int sysctl_sched_prefer_spread;
 extern unsigned int sysctl_sched_cluster_util_thres_pct_clust[MAX_CLUSTERS];
 
 /* 1ms default for 20ms window size scaled to 1024 */
@@ -1084,12 +1085,31 @@ static inline bool task_reject_partialhalt_cpu(struct task_struct *p, int cpu)
  * Returns -1 if packing_cpu if not found or is unsuitable to be packed on  to
  * Returns a valid cpu number if packing_cpu is found and is usable
  */
+static inline bool walt_prefer_spread(int cpu, bool newly_idle)
+{
+	switch (READ_ONCE(sysctl_sched_prefer_spread)) {
+	case 1:
+		return is_min_possible_cluster_cpu(cpu);
+	case 2:
+		return true;
+	case 3:
+		return newly_idle && is_min_possible_cluster_cpu(cpu);
+	case 4:
+		return newly_idle;
+	default:
+		return false;
+	}
+}
+
 static inline int walt_find_and_choose_cluster_packing_cpu(int start_cpu, struct task_struct *p)
 {
 	struct walt_rq *wrq = &per_cpu(walt_rq, start_cpu);
 	struct walt_sched_cluster *cluster = wrq->cluster;
 	cpumask_t unhalted_cpus;
 	int packing_cpu;
+
+	if (walt_prefer_spread(start_cpu, false))
+		return -1;
 
 	/* if idle_enough feature is not enabled */
 	if (!sysctl_sched_idle_enough_clust[cluster->id])

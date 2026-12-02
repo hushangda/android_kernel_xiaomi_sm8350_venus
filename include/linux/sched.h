@@ -1703,7 +1703,12 @@ struct task_struct {
 		unsigned user_dumpable:1;
 	});
 #endif
+#ifdef CONFIG_XIAOMI_XR_QOS_NATIVE
+	/* Native XR QoS hint; consume existing task KABI padding, not WALT data. */
+	ANDROID_KABI_USE2(2, u32 xr_qos_request, u32 xr_qos_util_min);
+#else
 	ANDROID_KABI_RESERVE(2);
+#endif
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);
 #ifdef CONFIG_ARCH_LAHAINA

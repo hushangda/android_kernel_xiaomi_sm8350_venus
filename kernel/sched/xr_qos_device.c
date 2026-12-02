@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
-/* Xiaomi libxqos v2 ABI, backed by native task and dependency scheduling. */
+/* Xiaomi libxqos v2 explicit QoS ABI, backed by native WALT/uclamp. */
 #include <linux/capability.h>
 #include <linux/compat.h>
 #include <linux/cred.h>
@@ -12,7 +12,7 @@
 #include <linux/sched/task.h>
 #include <linux/security.h>
 #include <linux/uaccess.h>
-#include <linux/xr_qos.h>
+#include <linux/xr_qos_native.h>
 
 struct xr_qos_request {
 	__u32 qos;
@@ -32,9 +32,9 @@ static bool xr_qos_admin(void)
 		uid_eq(cred->euid, KUIDT_INIT(1000)) || capable(CAP_SYS_NICE);
 }
 
-static bool xr_qos_access(struct task_struct *p)
+static bool xr_qos_access(struct task_struct *p, bool admin)
 {
-	return xr_qos_admin() || uid_eq(current_euid(), task_uid(p));
+	return admin || uid_eq(current_euid(), task_uid(p));
 }
 
 static long xr_qos_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -43,6 +43,7 @@ static long xr_qos_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	struct task_struct *p, *thread;
 	void __user *ptr = (void __user *)arg;
 	int ret = 0;
+	bool admin = xr_qos_admin();
 
 	switch (cmd) {
 	case XR_QOS_SET:
@@ -61,7 +62,7 @@ static long xr_qos_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	p = find_task_by_vpid(request.id);
 	if (!p) {
 		ret = -ESRCH;
-	} else if (!xr_qos_access(p) || p->flags & PF_KTHREAD) {
+	} else if (!xr_qos_access(p, admin) || p->flags & PF_KTHREAD) {
 		ret = -EPERM;
 	} else {
 		get_task_struct(p);
@@ -77,19 +78,24 @@ static long xr_qos_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (ret)
 			break;
 		if (cmd == XR_QOS_SET) {
-			/* Fixed XR RT priority, with bounded own-UID admission in the graph. */
-			ret = xr_qos_set(p, request.qos, !xr_qos_admin());
+			/* Native bounded utilization hint, no unprivileged RT promotion. */
+			ret = xr_qos_native_set(p, request.qos, !admin);
 		}
 		else if (request.qos > 1)
 			ret = -EINVAL;
 		else
-			ret = xr_qos_async_arm(p, request.qos != 0);
+			ret = request.qos ? -EOPNOTSUPP : 0;
 		break;
 	case XR_QOS_GET_PID:
+		ret = security_task_getscheduler(p);
+		if (ret)
+			break;
 		request.qos = 0;
 		rcu_read_lock();
 		for_each_thread(p, thread) {
-			request.qos = max(request.qos, xr_qos_get(thread));
+			if (!xr_qos_access(thread, admin))
+				continue;
+			request.qos = max(request.qos, xr_qos_native_get(thread));
 			if (request.qos == 10)
 				break;
 		}
@@ -99,7 +105,10 @@ static long xr_qos_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			ret = -EFAULT;
 		break;
 	case XR_QOS_GET_TID:
-		request.qos = xr_qos_get(p);
+		ret = security_task_getscheduler(p);
+		if (ret)
+			break;
+		request.qos = xr_qos_native_get(p);
 		if (copy_to_user(ptr, &request, sizeof(request)))
 			ret = -EFAULT;
 		break;
@@ -111,7 +120,6 @@ static long xr_qos_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 static const struct file_operations xr_qos_fops = {
 	.owner = THIS_MODULE,
 	.open = nonseekable_open,
-	.llseek = no_llseek,
 	.unlocked_ioctl = xr_qos_ioctl,
 #ifdef CONFIG_COMPAT
 	.compat_ioctl = compat_ptr_ioctl,
@@ -134,6 +142,6 @@ static int __init xr_qos_init(void)
 	BUILD_BUG_ON(XR_QOS_ASYNC != 0x4008780b);
 	return misc_register(&xr_qos_device);
 }
-/* All seven hooks are built-in dependencies of CONFIG_XIAOMI_XR_QOS. */
+/* Explicit QoS is native; dependency graph/async is not advertised. */
 device_initcall(xr_qos_init);
 MODULE_LICENSE("GPL");
