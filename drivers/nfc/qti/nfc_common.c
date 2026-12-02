@@ -183,11 +183,26 @@ int nfc_ldo_unvote(struct nfc_dev *nfc_dev)
 	return ret;
 }
 
+static void nfc_cold_reset_power_lost(struct nfc_dev *nfc_dev)
+{
+	struct cold_reset *reset = &nfc_dev->cold_reset;
+	unsigned long flags;
+
+	spin_lock_irqsave(&reset->lock, flags);
+	reset->sequence++;
+	reset->status = -ENODEV;
+	smp_store_release(&reset->rsp_pending, false);
+	spin_unlock_irqrestore(&reset->lock, flags);
+	wake_up_interruptible(&reset->read_wq);
+}
+
 void gpio_set_ven(struct nfc_dev *nfc_dev, int value)
 {
 	if (gpio_get_value(nfc_dev->gpio.ven) != value) {
 		gpio_set_value(nfc_dev->gpio.ven, value);
-		// hardware dependent delay
+		if (!value)
+			nfc_cold_reset_power_lost(nfc_dev);
+		/* Hardware-dependent delay. */
 		usleep_range(10000, 10100);
 	}
 }
@@ -258,6 +273,11 @@ int nfc_misc_probe(struct nfc_dev *nfc_dev,
 {
 	int ret = 0;
 
+	mutex_init(&nfc_dev->power_mutex);
+	spin_lock_init(&nfc_dev->cold_reset.lock);
+	init_waitqueue_head(&nfc_dev->cold_reset.read_wq);
+	nfc_dev->cold_reset.status = -EIO;
+
 	ret = alloc_chrdev_region(&nfc_dev->devno, 0, count, devname);
 	if (ret < 0) {
 		pr_err("%s: failed to alloc chrdev region ret %d\n",
@@ -302,10 +322,6 @@ int nfc_misc_probe(struct nfc_dev *nfc_dev,
 		return -ENOMEM;
 	}
 
-	nfc_dev->cold_reset.rsp_pending = false;
-	nfc_dev->cold_reset.is_nfc_enabled = false;
-	init_waitqueue_head(&nfc_dev->cold_reset.read_wq);
-
 	return 0;
 }
 
@@ -345,71 +361,214 @@ error:
 	return ret;
 }
 
-void read_cold_reset_rsp(struct nfc_dev *nfc_dev, char *header)
+static int nfc_cold_reset_begin(struct cold_reset *reset, u32 *sequence)
 {
-	int ret = -1;
-	char *cold_reset_rsp = NULL;
-	struct cold_reset *cold_reset = &nfc_dev->cold_reset;
+	unsigned long flags;
+	int ret = 0;
 
-	cold_reset_rsp = kzalloc(COLD_RESET_RSP_LEN, GFP_DMA | GFP_KERNEL);
-	if (!cold_reset_rsp)
-		return;
+	spin_lock_irqsave(&reset->lock, flags);
+	if (reset->rsp_pending) {
+		ret = -EBUSY;
+	} else {
+		*sequence = ++reset->sequence;
+		reset->status = -EINPROGRESS;
+		smp_store_release(&reset->rsp_pending, true);
+	}
+	spin_unlock_irqrestore(&reset->lock, flags);
+	return ret;
+}
+
+static void nfc_cold_reset_finish(struct cold_reset *reset, u32 sequence,
+				  int status)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&reset->lock, flags);
+	if (reset->rsp_pending && reset->sequence == sequence) {
+		reset->status = status;
+		smp_store_release(&reset->rsp_pending, false);
+	}
+	spin_unlock_irqrestore(&reset->lock, flags);
+	wake_up_interruptible(&reset->read_wq);
+}
+
+/*
+ * Accept either a header already read by HAL RX, a complete frame, or a
+ * direct read while no HAL reader owns the I2C read mutex. Read only bytes
+ * that have not already been consumed. Do not turn transport errors into
+ * positive chip status values.
+ */
+static int nfc_cold_reset_read(struct nfc_dev *dev, const char *data,
+			       size_t len)
+{
+	char *rsp;
+	size_t expected, remaining;
+	int ret;
+
+	rsp = kmalloc(NCI_HDR_LEN + 255, GFP_KERNEL | GFP_DMA);
+	if (!rsp)
+		return -ENOMEM;
+
+	if (!data) {
+		ret = dev->nfc_read(dev, rsp, NCI_HDR_LEN);
+		if (ret != NCI_HDR_LEN) {
+			ret = ret < 0 ? ret : -EIO;
+			goto out;
+		}
+		len = NCI_HDR_LEN;
+	} else {
+		if (len < NCI_HDR_LEN || len > NCI_HDR_LEN + 255) {
+			ret = -EPROTO;
+			goto out;
+		}
+		memcpy(rsp, data, len);
+	}
+
+	if ((u8)rsp[0] != COLD_RESET_RSP_GID ||
+	    (u8)rsp[1] != COLD_RESET_OID) {
+		ret = -EPROTO;
+		goto out;
+	}
+	expected = NCI_HDR_LEN + (u8)rsp[2];
+	if (len > expected) {
+		ret = -EPROTO;
+		goto out;
+	}
+	remaining = expected - len;
+	if (remaining) {
+		if (dev->interface == PLATFORM_IF_I2C)
+			ret = dev->nfc_read(dev, rsp + len, remaining);
+		else
+			ret = dev->i3c_dev.nfc_read_direct(dev, rsp + len,
+							 remaining);
+		if (ret != remaining) {
+			ret = ret < 0 ? ret : -EIO;
+			goto out;
+		}
+	}
+	/* Drain a malformed matching frame, but never report success for it. */
+	if (expected != COLD_RESET_RSP_LEN)
+		ret = -EPROTO;
+	else
+		ret = (u8)rsp[NCI_PAYLOAD_IDX];
+out:
+	kfree(rsp);
+	return ret;
+}
+
+bool nfc_handle_cold_reset_rsp(struct nfc_dev *dev, const char *data,
+			      size_t len)
+{
+	struct cold_reset *reset = &dev->cold_reset;
+	unsigned long flags;
+	u32 sequence;
+	int ret;
+
+	if (!data || len < NCI_HDR_LEN ||
+	    (u8)data[0] != COLD_RESET_RSP_GID ||
+	    (u8)data[1] != COLD_RESET_OID)
+		return false;
+
+	spin_lock_irqsave(&reset->lock, flags);
+	if (!reset->rsp_pending) {
+		spin_unlock_irqrestore(&reset->lock, flags);
+		return false;
+	}
+	sequence = reset->sequence;
+	spin_unlock_irqrestore(&reset->lock, flags);
+
+	ret = nfc_cold_reset_read(dev, data, len);
+	nfc_cold_reset_finish(reset, sequence, ret);
+	return true;
+}
+
+static int nfc_ese_cold_reset(struct nfc_dev *dev)
+{
+	struct cold_reset *reset = &dev->cold_reset;
+	bool direct = false, own_intr = false;
+	u32 sequence;
+	long waited;
+	int ret;
 
 	/*
-	 * read header also if NFC is disabled
-	 * for enable case, will be taken care by nfc read thread
+	 * Do not wait for a blocking HAL read to release read_mutex.
+	 * If it owns the bus, that reader will dispatch our response.
 	 */
-	if ((!cold_reset->is_nfc_enabled) &&
-		(nfc_dev->interface == PLATFORM_IF_I2C)) {
+	if (dev->interface == PLATFORM_IF_I2C &&
+	    !READ_ONCE(reset->is_nfc_enabled))
+		direct = mutex_trylock(&dev->read_mutex);
 
-		ret = nfc_dev->nfc_read(nfc_dev, cold_reset_rsp,
-						NCI_HDR_LEN);
-		if (ret != NCI_HDR_LEN) {
-			pr_err("%s: failure to read complete cold reset rsp header\n",
-			       __func__);
-			goto error;
+	/*
+	 * In direct mode there may be no HAL reader to drain a late reply.
+	 * Consume it if already signalled; require a fresh ioctl afterwards.
+	 */
+	if (direct && READ_ONCE(reset->rsp_pending) &&
+	    gpio_get_value(dev->gpio.irq)) {
+		sequence = READ_ONCE(reset->sequence);
+		ret = nfc_cold_reset_read(dev, NULL, 0);
+		if (ret >= 0)
+			nfc_cold_reset_finish(reset, sequence, ret);
+		ret = ret < 0 ? ret : -EAGAIN;
+		goto out;
+	}
+
+	ret = nfc_cold_reset_begin(reset, &sequence);
+	if (ret)
+		goto out;
+
+	if (direct || (dev->interface != PLATFORM_IF_I2C &&
+		       !READ_ONCE(reset->is_nfc_enabled))) {
+		ret = dev->nfc_enable_intr(dev);
+		if (ret < 0)
+			goto send_failed;
+		own_intr = true;
+	}
+
+	/* Arm before sending: the RX thread may run before write returns. */
+	ret = send_cold_reset_cmd(dev);
+	if (ret != COLD_RESET_CMD_LEN) {
+		ret = ret < 0 ? ret : -EIO;
+		goto send_failed;
+	}
+
+	if (direct) {
+		waited = wait_event_interruptible_timeout(dev->read_wq,
+			gpio_get_value(dev->gpio.irq) ||
+			!gpio_get_value(dev->gpio.ven),
+			msecs_to_jiffies(COLD_RESET_TIMEOUT_MS));
+		if (waited <= 0) {
+			ret = waited < 0 ? (int)waited : -ETIMEDOUT;
+			goto out;
 		}
-	} else if (header) {
-
-		/* For I3C driver, header is read by the worker thread */
-		memcpy(cold_reset_rsp, header, NCI_HDR_LEN);
-
+		if (!gpio_get_value(dev->gpio.ven)) {
+			ret = -ENODEV;
+			goto send_failed;
+		}
+		ret = nfc_cold_reset_read(dev, NULL, 0);
+		nfc_cold_reset_finish(reset, sequence, ret);
 	} else {
-		pr_err("%s: - invalid or NULL header\n", __func__);
-		goto error;
+		waited = wait_event_interruptible_timeout(reset->read_wq,
+			!smp_load_acquire(&reset->rsp_pending),
+			msecs_to_jiffies(COLD_RESET_TIMEOUT_MS));
+		if (waited <= 0) {
+			/* Leave the outstanding reply quarantined until drained. */
+			ret = waited < 0 ? (int)waited : -ETIMEDOUT;
+			goto out;
+		}
+		ret = READ_ONCE(reset->status);
 	}
+	goto out;
 
-	if ((cold_reset_rsp[0] != COLD_RESET_RSP_GID)
-	    || (cold_reset_rsp[1] != COLD_RESET_OID)) {
-		pr_err("%s: - invalid response GID or OID for cold_reset\n",
-		       __func__);
-		ret = -EINVAL;
-		goto error;
-	}
-	if ((u8)cold_reset_rsp[2] != COLD_RESET_RSP_LEN - NCI_HDR_LEN) {
-		pr_err("%s: - invalid response for cold_reset\n", __func__);
-		ret = -EINVAL;
-		goto error;
-	}
-
-	if (nfc_dev->interface == PLATFORM_IF_I2C)
-		ret = nfc_dev->nfc_read(nfc_dev,
-			     &cold_reset_rsp[NCI_PAYLOAD_IDX],
-			     cold_reset_rsp[2]);
-	else
-		ret = nfc_dev->i3c_dev.nfc_read_direct(nfc_dev,
-			     &cold_reset_rsp[NCI_PAYLOAD_IDX],
-			     cold_reset_rsp[2]);
-
-	if (ret != (u8)cold_reset_rsp[2]) {
-		pr_err("%s: failure to read complete cold reset rsp payload\n",
-			__func__);
-		goto error;
-	}
-	cold_reset->status = cold_reset_rsp[NCI_PAYLOAD_IDX];
-
-error:
-	kfree(cold_reset_rsp);
+send_failed:
+	nfc_cold_reset_finish(reset, sequence, ret);
+out:
+	if (own_intr)
+		dev->nfc_disable_intr(dev);
+	if (direct)
+		mutex_unlock(&dev->read_mutex);
+	if (ret < 0)
+		pr_err_ratelimited("%s: cold reset failed: %d\n", __func__, ret);
+	return ret;
 }
 
 /*
@@ -430,8 +589,9 @@ static int nfc_ese_pwr(struct nfc_dev *nfc_dev, unsigned long arg)
 		 * VEN state will remain HIGH if NFC is enabled otherwise
 		 * it will be set as LOW
 		 */
-		nfc_dev->nfc_ven_enabled = gpio_get_value(nfc_dev->gpio.ven);
-		if (!nfc_dev->nfc_ven_enabled) {
+		if (!nfc_dev->is_ese_session_active)
+			nfc_dev->nfc_ven_enabled = gpio_get_value(nfc_dev->gpio.ven);
+		if (!gpio_get_value(nfc_dev->gpio.ven)) {
 			pr_debug("eSE HAL service setting ven HIGH\n");
 			gpio_set_ven(nfc_dev, 1);
 		} else {
@@ -447,55 +607,7 @@ static int nfc_ese_pwr(struct nfc_dev *nfc_dev, unsigned long arg)
 		}
 		nfc_dev->is_ese_session_active = false;
 	} else if (arg == ESE_COLD_RESET) {
-
-		// set default value for status as failure
-		nfc_dev->cold_reset.status = -EIO;
-
-		ret = send_cold_reset_cmd(nfc_dev);
-		if (ret <= 0) {
-			pr_err("failed to send cold reset command\n");
-			return nfc_dev->cold_reset.status;
-		}
-
-		nfc_dev->cold_reset.rsp_pending = true;
-
-		// check if NFC is enabled
-		if (nfc_dev->cold_reset.is_nfc_enabled) {
-
-			/*
-			 * nfc_read thread will initiate cold reset response
-			 * and it will signal for data available
-			 */
-			wait_event_interruptible(nfc_dev->cold_reset.read_wq,
-				!nfc_dev->cold_reset.rsp_pending);
-
-		} else {
-
-			// Read data as NFC thread is not active
-
-			nfc_dev->nfc_enable_intr(nfc_dev);
-
-			if (nfc_dev->interface == PLATFORM_IF_I2C) {
-				ret = wait_event_interruptible_timeout(
-					nfc_dev->read_wq,
-					!nfc_dev->i2c_dev.irq_enabled,
-					msecs_to_jiffies(MAX_IRQ_WAIT_TIME));
-				if (ret <= 0) {
-					nfc_dev->nfc_disable_intr(nfc_dev);
-					nfc_dev->cold_reset.rsp_pending = false;
-					return nfc_dev->cold_reset.status;
-				}
-				read_cold_reset_rsp(nfc_dev, NULL);
-				nfc_dev->cold_reset.rsp_pending = false;
-			} else {
-				wait_event_interruptible(
-					nfc_dev->cold_reset.read_wq,
-					!nfc_dev->cold_reset.rsp_pending);
-				nfc_dev->nfc_disable_intr(nfc_dev);
-			}
-		}
-
-		ret = nfc_dev->cold_reset.status;
+		ret = nfc_ese_cold_reset(nfc_dev);
 
 	} else if (arg == ESE_POWER_STATE) {
 		// eSE power state
@@ -587,10 +699,8 @@ static int nfc_ioctl_power_states(struct nfc_dev *nfc_dev, unsigned long arg)
 		 * TODO: Enable Ven reset for I3C, after hot join integration
 		 */
 
-		gpio_set_value(nfc_dev->gpio.ven, 0);
-		usleep_range(10000, 10100);
-		gpio_set_value(nfc_dev->gpio.ven, 1);
-		usleep_range(10000, 10100);
+		gpio_set_ven(nfc_dev, 0);
+		gpio_set_ven(nfc_dev, 1);
 		pr_info("%s VEN forced reset done\n", __func__);
 
 	} else if (arg == NFC_FW_DWL_LOW) {
@@ -612,12 +722,12 @@ static int nfc_ioctl_power_states(struct nfc_dev *nfc_dev, unsigned long arg)
 		/*
 		 * Setting flag true when NFC is enabled
 		 */
-		nfc_dev->cold_reset.is_nfc_enabled = true;
+		WRITE_ONCE(nfc_dev->cold_reset.is_nfc_enabled, true);
 	} else if (arg == NFC_DISABLE) {
 		/*
 		 * Setting flag true when NFC is disabled
 		 */
-		nfc_dev->cold_reset.is_nfc_enabled = false;
+		WRITE_ONCE(nfc_dev->cold_reset.is_nfc_enabled, false);
 	}  else {
 		pr_err("%s bad arg %lu\n", __func__, arg);
 		ret = -ENOIOCTLCMD;
@@ -679,13 +789,19 @@ long nfc_dev_ioctl(struct file *pfile, unsigned int cmd, unsigned long arg)
 
 	switch (cmd) {
 	case NFC_SET_PWR:
+		mutex_lock(&nfc_dev->power_mutex);
 		ret = nfc_ioctl_power_states(nfc_dev, arg);
+		mutex_unlock(&nfc_dev->power_mutex);
 		break;
 	case ESE_SET_PWR:
+		mutex_lock(&nfc_dev->power_mutex);
 		ret = nfc_ese_pwr(nfc_dev, arg);
+		mutex_unlock(&nfc_dev->power_mutex);
 		break;
 	case ESE_GET_PWR:
+		mutex_lock(&nfc_dev->power_mutex);
 		ret = nfc_ese_pwr(nfc_dev, ESE_POWER_STATE);
+		mutex_unlock(&nfc_dev->power_mutex);
 		break;
 	case NFCC_GET_INFO:
 		ret = nfc_ioctl_nfcc_info(pfile, arg);
@@ -784,7 +900,7 @@ static int is_data_available_for_read(struct nfc_dev *nfc_dev)
 int nfcc_hw_check(struct nfc_dev *nfc_dev)
 {
 	int ret = 0;
-	unsigned char reset_ntf_len = 0;
+	size_t reset_ntf_len = 0;
 	char *nci_reset_cmd = NULL;
 	char *nci_reset_rsp = NULL;
 	char *nci_reset_ntf = NULL;
@@ -846,7 +962,7 @@ int nfcc_hw_check(struct nfc_dev *nfc_dev)
 	/* send NCI CORE RESET CMD with Keep Config parameters */
 	ret = nfc_dev->nfc_write(nfc_dev, nci_reset_cmd, NCI_RESET_CMD_LEN,
 				MAX_RETRY_COUNT);
-	if (ret <= 0) {
+	if (ret != NCI_RESET_CMD_LEN) {
 		pr_err("%s: - nfc core reset error\n", __func__);
 
 		if (gpio_is_valid(nfc_dev->gpio.dwl_req)) {
@@ -872,7 +988,7 @@ int nfcc_hw_check(struct nfc_dev *nfc_dev)
 
 		ret = nfc_dev->nfc_write(nfc_dev, nci_get_version_cmd,
 				NCI_GET_VERSION_CMD_LEN, MAX_RETRY_COUNT);
-		if (ret <= 0) {
+		if (ret != NCI_GET_VERSION_CMD_LEN) {
 			pr_err("%s: - nfc get version cmd error ret %d\n",
 					__func__, ret);
 			goto err_nfcc_hw_check;
@@ -895,7 +1011,7 @@ int nfcc_hw_check(struct nfc_dev *nfc_dev)
 
 		ret = nfc_dev->nfc_read(nfc_dev, nci_get_version_rsp,
 					NCI_GET_VERSION_RSP_LEN);
-		if (ret <= 0) {
+		if (ret < 8 || ret > NCI_GET_VERSION_RSP_LEN) {
 			pr_err("%s: - nfc get version rsp error ret %d\n",
 				__func__, ret);
 #ifdef NQ_READ_INT
@@ -938,7 +1054,7 @@ int nfcc_hw_check(struct nfc_dev *nfc_dev)
 
 	/* Read Response of RESET command */
 	ret = nfc_dev->nfc_read(nfc_dev, nci_reset_rsp, NCI_RESET_RSP_LEN);
-	if (ret <= 0) {
+	if (ret != NCI_RESET_RSP_LEN) {
 		pr_err("%s: - nfc rst rsp read err %d\n", __func__,
 					ret);
 
@@ -977,7 +1093,12 @@ int nfcc_hw_check(struct nfc_dev *nfc_dev)
 		goto err_nfcc_hw_check;
 	}
 
-	reset_ntf_len = NCI_HDR_LEN + nci_reset_ntf[NCI_PAYLOAD_LEN_IDX] - 1;
+	if (ret < NCI_HDR_LEN || ret > NCI_RESET_NTF_LEN ||
+	    NCI_HDR_LEN + (u8)nci_reset_ntf[NCI_PAYLOAD_LEN_IDX] > ret ||
+	    (u8)nci_reset_ntf[NCI_PAYLOAD_LEN_IDX] < NFC_CHIP_TYPE_OFF + 1)
+		goto err_nfcc_hw_check;
+
+	reset_ntf_len = NCI_HDR_LEN + (u8)nci_reset_ntf[NCI_PAYLOAD_LEN_IDX] - 1;
 	if (reset_ntf_len > NCI_HDR_LEN) {
 		nfc_dev->nqx_info.info.chip_type =
 			nci_reset_ntf[reset_ntf_len - NFC_CHIP_TYPE_OFF];

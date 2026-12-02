@@ -75,6 +75,7 @@
 // Retry count for normal write
 #define NO_RETRY				(1)
 #define MAX_IRQ_WAIT_TIME		(90)
+#define COLD_RESET_TIMEOUT_MS		2000
 #define WAKEUP_SRC_TIMEOUT		(2000)
 
 #define NFC_MAGIC 0xE9
@@ -206,8 +207,10 @@ struct platform_ldo {
 //Features specific Parameters
 struct cold_reset {
 	wait_queue_head_t read_wq;
+	spinlock_t lock;
 	bool rsp_pending;
-	uint8_t status;
+	u32 sequence;
+	int status;
 	/* Is NFC enabled from UI */
 	bool is_nfc_enabled;
 };
@@ -217,6 +220,7 @@ struct nfc_dev {
 	wait_queue_head_t read_wq;
 	struct mutex read_mutex;
 	struct mutex dev_ref_mutex;
+	struct mutex power_mutex;
 	unsigned int dev_ref_count;
 	struct class *nfc_class;
 	struct device *nfc_device;
@@ -263,7 +267,8 @@ int nfc_misc_probe(struct nfc_dev *nfc_dev,
 		      char *devname, char *classname);
 void nfc_misc_remove(struct nfc_dev *nfc_dev, int count);
 int configure_gpio(unsigned int gpio, int flag);
-void read_cold_reset_rsp(struct nfc_dev *nfc_dev, char *header);
+bool nfc_handle_cold_reset_rsp(struct nfc_dev *nfc_dev,
+			      const char *data, size_t len);
 void gpio_set_ven(struct nfc_dev *nfc_dev, int value);
 int nfcc_hw_check(struct nfc_dev *nfc_dev);
 int nfc_ldo_config(struct device *dev, struct nfc_dev *nfc_dev);

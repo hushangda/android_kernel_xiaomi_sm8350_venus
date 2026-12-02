@@ -155,7 +155,7 @@ static ssize_t nfc_i2c_dev_read(struct file *filp, char __user *buf,
 	pr_debug("%s : reading   %zu bytes.\n", __func__, count);
 
 	mutex_lock(&nfc_dev->read_mutex);
-
+retry:
 	if (!gpio_get_value(nfc_dev->gpio.irq)) {
 		if (filp->f_flags & O_NONBLOCK) {
 			pr_err(":f_falg has O_NONBLOCK. EAGAIN\n");
@@ -164,13 +164,10 @@ static ssize_t nfc_i2c_dev_read(struct file *filp, char __user *buf,
 		}
 		while (1) {
 			ret = 0;
-			if (!i2c_dev->irq_enabled) {
-				i2c_dev->irq_enabled = true;
-				enable_irq(i2c_dev->client->irq);
-			}
+			i2c_enable_irq(nfc_dev);
 			if (!gpio_get_value(nfc_dev->gpio.irq)) {
 				ret = wait_event_interruptible(nfc_dev->read_wq,
-						       !i2c_dev->irq_enabled);
+						       !READ_ONCE(i2c_dev->irq_enabled));
 
 				if (ret) {
 					/*
@@ -220,20 +217,9 @@ static ssize_t nfc_i2c_dev_read(struct file *filp, char __user *buf,
 	 * NFC HAL process shouldn't receive this data as
 	 * command was sent by SPI driver
 	 */
-	if (ret >= NCI_HDR_LEN && nfc_dev->cold_reset.rsp_pending
-		&& (tmp[0] == COLD_RESET_RSP_GID)
-		&& (tmp[1] == COLD_RESET_OID)) {
-		read_cold_reset_rsp(nfc_dev, tmp);
-		nfc_dev->cold_reset.rsp_pending = false;
-		wake_up_interruptible(&nfc_dev->cold_reset.read_wq);
-		mutex_unlock(&nfc_dev->read_mutex);
-		/*
-		 * NFC process doesn't know about cold reset command
-		 * being sent as it was initiated by eSE process
-		 * we shouldn't return any data to NFC process
-		 */
-		return 0;
-	}
+	if (nfc_handle_cold_reset_rsp(nfc_dev, tmp, ret))
+		/* The eSE reply is internal, not EOF for the NFC HAL. */
+		goto retry;
 	if (copy_to_user(buf, tmp, ret)) {
 		pr_warn("%s : failed to copy to user space\n", __func__);
 		ret = -EFAULT;
@@ -290,6 +276,9 @@ static const struct file_operations nfc_i2c_dev_fops = {
 	.open = nfc_dev_open,
 	.release = nfc_dev_close,
 	.unlocked_ioctl = nfc_dev_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = nfc_dev_ioctl,
+#endif
 };
 
 int nfc_i2c_dev_probe(struct i2c_client *client)

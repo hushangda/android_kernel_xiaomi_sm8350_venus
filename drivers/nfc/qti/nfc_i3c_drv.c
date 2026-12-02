@@ -395,19 +395,9 @@ static void i3c_workqueue_handler(struct work_struct *work)
 	 * NFC HAL process shouldn't receive this data as
 	 * command was sent by SPI driver
 	 */
-	if (nfc_dev->cold_reset.rsp_pending
-		&& (tmp[0] == COLD_RESET_RSP_GID)
-		&& (tmp[1] == COLD_RESET_OID)) {
-		read_cold_reset_rsp(nfc_dev, tmp);
-		nfc_dev->cold_reset.rsp_pending = false;
-		wake_up_interruptible(&nfc_dev->cold_reset.read_wq);
-		/*
-		 * NFC process doesn't know about cold reset command
-		 * being sent as it was initiated by eSE process
-		 * we shouldn't return any data to NFC process
-		 */
+	if (ret == NCI_HDR_LEN && hdr_len == NCI_HDR_LEN &&
+	    nfc_handle_cold_reset_rsp(nfc_dev, (char *)tmp, ret))
 		return;
-	}
 
 	ret = i3c_read(nfc_dev, tmp + hdr_len, length_byte);
 	if (ret < 0) {
@@ -571,6 +561,9 @@ static const struct file_operations nfc_i3c_dev_fops = {
 	.open = nfc_dev_open,
 	.release = nfc_dev_close,
 	.unlocked_ioctl = nfc_dev_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = nfc_dev_ioctl,
+#endif
 };
 
 /** @brief   This API can be used to probe I3c device.
