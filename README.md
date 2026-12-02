@@ -1,3 +1,7 @@
+# 小米 11（Venus / SM8350）Linux 6.18.65
+
+设备源码目录、构建命令和主机回归测试见 [Venus 6.18.65 维护说明](README_VENUS_6.18.65.md)。
+
 # How do I submit patches to Android Common Kernels
 
 1. BEST: Make all of your changes to upstream Linux. If appropriate, backport to the stable releases.
