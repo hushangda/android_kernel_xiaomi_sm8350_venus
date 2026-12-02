@@ -39,6 +39,12 @@ static char board_sensor_temp[128];
 static u64 board_sensor_updated_ns;
 static int board_sensor_error = -ENODATA;
 static char board_sensor_second_temp[128];
+static const char *ambient_sensor;
+static int ambient_temp;
+static bool ambient_valid;
+static u64 ambient_updated_ns;
+static atomic_t powersave_mode = ATOMIC_INIT(-1);
+static atomic_t power_level = ATOMIC_INIT(-1);
 static DEFINE_MUTEX(thermal_message_lock);
 
 static ssize_t
@@ -384,6 +390,102 @@ static DEVICE_ATTR(poor_modem_limit, 0664,
            thermal_poor_modem_limit_show, thermal_poor_modem_limit_store);
 
 
+/* The donor exposes a producer/consumer relay, not a synthetic sensor.
+ * Require a fresh real sample before returning ambient temperature.
+ */
+static ssize_t ambient_sensor_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%s\n", ambient_sensor ?: "invalid");
+}
+static DEVICE_ATTR_RO(ambient_sensor);
+
+static ssize_t ambient_sensor_temp_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	ssize_t ret;
+
+	mutex_lock(&thermal_message_lock);
+	if (!ambient_valid || ktime_get_boottime_ns() - ambient_updated_ns >
+	    BOARD_SENSOR_MAX_AGE_NS)
+		ret = -ENODATA;
+	else
+		ret = sysfs_emit(buf, "%d\n", ambient_temp);
+	mutex_unlock(&thermal_message_lock);
+	return ret;
+}
+
+static ssize_t ambient_sensor_temp_store(struct device *dev,
+					 struct device_attribute *attr,
+					 const char *buf, size_t count)
+{
+	int temp, ret = kstrtoint(buf, 10, &temp);
+
+	if (ret)
+		return ret;
+	if (temp < -100000 || temp > 150000)
+		return -ERANGE;
+	mutex_lock(&thermal_message_lock);
+	ambient_temp = temp;
+	ambient_updated_ns = ktime_get_boottime_ns();
+	ambient_valid = true;
+	mutex_unlock(&thermal_message_lock);
+	sysfs_notify(&dev->kobj, NULL, "ambient_sensor_temp");
+	return count;
+}
+static DEVICE_ATTR_RW(ambient_sensor_temp);
+
+static ssize_t powersave_mode_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", atomic_read(&powersave_mode));
+}
+
+static ssize_t powersave_mode_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	int value, ret = kstrtoint(buf, 10, &value);
+
+	if (ret)
+		return ret;
+	if (value < -1)
+		return -EINVAL;
+	atomic_set(&powersave_mode, value);
+	sysfs_notify(&dev->kobj, NULL, "powersave_mode");
+	return count;
+}
+static DEVICE_ATTR_RW(powersave_mode);
+
+static ssize_t power_level_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%d\n", atomic_read(&power_level));
+}
+
+static ssize_t power_level_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	int value, ret = kstrtoint(buf, 10, &value);
+
+	if (ret)
+		return ret;
+	if (value < -1)
+		return -EINVAL;
+	atomic_set(&power_level, value);
+	sysfs_notify(&dev->kobj, NULL, "power_level");
+	return count;
+}
+static DEVICE_ATTR_RW(power_level);
+
+static struct attribute *xiaomi_power_save_attrs[] = {
+	&dev_attr_powersave_mode.attr,
+	&dev_attr_power_level.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(xiaomi_power_save);
+
 /* The native ACK 6.1 thermal core owns the class; this vendor device
  * is created after postcore_initcall(thermal_init) before module_init.
  */
@@ -399,6 +501,8 @@ static struct attribute *xiaomi_thermal_message_attrs[] = {
 	&dev_attr_board_sensor.attr,
 	&dev_attr_board_sensor_temp.attr,
 	&dev_attr_board_sensor_second_temp.attr,
+	&dev_attr_ambient_sensor.attr,
+	&dev_attr_ambient_sensor_temp.attr,
 	&dev_attr_charger_temp.attr,
 	&dev_attr_modem_limit.attr,
 	&dev_attr_market_download_limit.attr,
@@ -412,12 +516,15 @@ ATTRIBUTE_GROUPS(xiaomi_thermal_message);
 static int __init mi_thermal_message_init(void)
 {
 	struct device_node *np;
+	struct device *power_save;
 	const char *name;
 
 	np = of_find_node_by_name(NULL, "thermal-message");
 	if (np) {
 		if (!of_property_read_string(np, "board-sensor", &name))
 			board_sensor = name;
+		if (!of_property_read_string(np, "ambient-sensor", &name))
+			ambient_sensor = name;
 		of_node_put(np);
 	}
 	if (!board_sensor)
@@ -434,6 +541,11 @@ static int __init mi_thermal_message_init(void)
 		pr_err("Xiaomi thermal_message sysfs device failed: %d\n", err);
 		return err;
 	}
+	power_save = device_create_with_groups(venus_thermal_class(), NULL, 0,
+				NULL, xiaomi_power_save_groups, "power_save");
+	if (IS_ERR(power_save))
+		pr_warn("Xiaomi power_save ABI registration failed: %ld\n",
+			PTR_ERR(power_save));
 	pr_info("Xiaomi thermal_message ABI registered, board sensor: %s\n",
 		board_sensor);
 	return 0;

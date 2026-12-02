@@ -2382,6 +2382,22 @@ static ssize_t charge_counter_show(const struct class *c,
 }
 static CLASS_ATTR_RO(charge_counter);
 
+static ssize_t charge_full_design_show(const struct class *c,
+		const struct class_attribute *attr, char *buf)
+{
+	struct battery_chg_dev *bcdev = container_of(c, struct battery_chg_dev,
+						battery_class);
+	struct power_supply *psy = bcdev->psy_list[PSY_TYPE_BATTERY].psy;
+	union power_supply_propval val;
+	int ret;
+
+	if (!psy)
+		return -ENODEV;
+	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN, &val);
+	return ret ? ret : sysfs_emit(buf, "%d\n", val.intval);
+}
+static CLASS_ATTR_RO(charge_full_design);
+
 static ssize_t soh_show(const struct class *c, const struct class_attribute *attr,
 			char *buf)
 {
@@ -4392,6 +4408,7 @@ static struct attribute *battery_class_attrs[] = {
 	&class_attr_soh.attr,
 	&class_attr_resistance.attr,
 	&class_attr_charge_counter.attr,
+	&class_attr_charge_full_design.attr,
 #ifdef CONFIG_QTI_THERMAL
 	&class_attr_board_sensor_temp.attr,
 #endif

@@ -799,6 +799,104 @@ u32 socinfo_get_serial_number(void)
 EXPORT_SYMBOL_GPL(socinfo_get_serial_number);
 #endif
 
+#ifdef CONFIG_MACH_XIAOMI_VENUS
+/* Qualcomm legacy userspace ABI, backed by the actual SMEM record.
+ * Format and length are checked before accessing every optional field.
+ */
+static int venus_socinfo_field(size_t offset, unsigned int version, u32 *value)
+{
+	const struct socinfo *info;
+	size_t size;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+	if (size < sizeof(info->fmt) || size < offset + sizeof(__le32) ||
+	    le32_to_cpu(info->fmt) < SOCINFO_VERSION(0, version))
+		return -ENODATA;
+	*value = get_unaligned_le32((const u8 *)info + offset);
+	return 0;
+}
+
+static ssize_t hw_platform_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	static const char * const names[] = {
+		[0] = "Unknown", [1] = "Surf", [2] = "FFA", [3] = "Fluid",
+		[4] = "SVLTE_FFA", [5] = "SLVTE_SURF", [7] = "MDM_MTP_NO_DISPLAY",
+		[8] = "MTP", [9] = "Liquid", [10] = "Dragon", [11] = "QRD",
+		[13] = "HRD", [14] = "DTV", [21] = "RCM", [23] = "STP",
+		[24] = "SBC", [31] = "HDK", [34] = "IDP",
+	};
+	u32 value;
+	int ret = venus_socinfo_field(offsetof(struct socinfo, hw_plat), 3, &value);
+
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%s\n", value < ARRAY_SIZE(names) &&
+			  names[value] ? names[value] : "Unknown");
+}
+static DEVICE_ATTR_RO(hw_platform);
+
+static ssize_t platform_subtype_show(struct device *dev,
+				   struct device_attribute *attr, char *buf)
+{
+	static const char * const names[] = {
+		"Unknown", "charm", "strange", "strange_2a",
+	};
+	static const char * const qrd_names[] = {
+		[0] = "QRD", [1] = "SKUAA", [2] = "SKUF", [3] = "SKUAB",
+		[5] = "SKUG",
+	};
+	u32 platform, subtype;
+	int ret = venus_socinfo_field(offsetof(struct socinfo, hw_plat), 3, &platform);
+
+	if (ret)
+		return ret;
+	ret = venus_socinfo_field(offsetof(struct socinfo, hw_plat_subtype), 6, &subtype);
+	if (ret)
+		return ret;
+	if (platform == 11)
+		return sysfs_emit(buf, "%s\n", subtype < ARRAY_SIZE(qrd_names) &&
+				  qrd_names[subtype] ? qrd_names[subtype] : "INVALID");
+	return sysfs_emit(buf, "%s\n", subtype < ARRAY_SIZE(names) ?
+			  names[subtype] : "Invalid");
+}
+static DEVICE_ATTR_RO(platform_subtype);
+
+static ssize_t platform_subtype_id_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	u32 value;
+	int ret = venus_socinfo_field(offsetof(struct socinfo, hw_plat_subtype), 6, &value);
+
+	return ret ? ret : sysfs_emit(buf, "%u\n", value);
+}
+static DEVICE_ATTR_RO(platform_subtype_id);
+
+static ssize_t platform_version_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	u32 value;
+	int ret = venus_socinfo_field(offsetof(struct socinfo, plat_ver), 4, &value);
+
+	return ret ? ret : sysfs_emit(buf, "%u\n", value);
+}
+static DEVICE_ATTR_RO(platform_version);
+
+static struct attribute *venus_socinfo_attrs[] = {
+	&dev_attr_hw_platform.attr,
+	&dev_attr_platform_subtype.attr,
+	&dev_attr_platform_subtype_id.attr,
+	&dev_attr_platform_version.attr,
+	NULL,
+};
+
+static const struct attribute_group venus_socinfo_group = {
+	.attrs = venus_socinfo_attrs,
+};
+#endif
+
 static int qcom_socinfo_probe(struct platform_device *pdev)
 {
 	struct qcom_socinfo *qs;
@@ -835,6 +933,9 @@ static int qcom_socinfo_probe(struct platform_device *pdev)
 			return -ENOMEM;
 	}
 
+#ifdef CONFIG_MACH_XIAOMI_VENUS
+	qs->attr.custom_attr_group = &venus_socinfo_group;
+#endif
 	qs->soc_dev = soc_device_register(&qs->attr);
 	if (IS_ERR(qs->soc_dev))
 		return PTR_ERR(qs->soc_dev);
