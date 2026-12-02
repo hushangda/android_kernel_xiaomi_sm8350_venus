@@ -87,9 +87,11 @@ android_kernel_xiaomi_sm8350_venus-6.18.65-rom-compat-out/arch/arm64/boot/Image.
 android_kernel_xiaomi_sm8350_venus-6.18.65-rom-compat-out/vmlinux
 android_kernel_xiaomi_sm8350_venus-6.18.65-rom-compat-out/modules.order
 android_kernel_xiaomi_sm8350_venus-6.18.65-rom-compat-out/kernelsu.ko
+android_kernel_xiaomi_sm8350_venus-6.18.65-rom-compat-out/build.log
+android_kernel_xiaomi_sm8350_venus-6.18.65-rom-compat-out/build-final.log
 ```
 
-可以通过 `JOBS`、`OUT_DIR`、`TOOLCHAIN_BIN`、`PAHOLE` 覆盖并行数、输出目录和工具路径。普通复现不要设置 `REUSE_CONFIG=0`；它会切换到板级 defconfig，而不是默认使用完整的已验证 ROM 配置。
+每次构建都会覆盖更新 `build.log` 和 `build-final.log`；摘要日志记录源码分支/提交、源码是否干净、工具链、配置哈希、镜像哈希和验证结果。可以通过 `JOBS`、`OUT_DIR`、`TOOLCHAIN_BIN`、`PAHOLE` 覆盖并行数、输出目录和工具路径。普通复现不要设置 `REUSE_CONFIG=0`；它会切换到板级 defconfig，而不是默认使用完整的已验证 ROM 配置。
 
 ## 5. 最新一次默认构建结果
 

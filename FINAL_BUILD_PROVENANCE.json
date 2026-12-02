@@ -27,8 +27,11 @@
     "repository": "hushangda/android_kernel_xiaomi_sm8350_venus-6.18.65",
     "remote": "https://github.com/hushangda/android_kernel_xiaomi_sm8350_venus-6.18.65.git",
     "branch": "venus-6.18.65",
-    "base_commit": "3a750be8a81a4c3809d6e23e3d7809ffaf09108f",
-    "source_kernelversion": "6.18.65"
+    "source_kernelversion": "6.18.65",
+    "commit": "63c7d361476740b96a503153244c96f1080ec0c3",
+    "kernel_code_commit": "3a750be8a81a4c3809d6e23e3d7809ffaf09108f",
+    "build_profile_commit": "8476e3fe3335897d9bad899e349677c7b28769b9",
+    "build_logging_commit": "63c7d361476740b96a503153244c96f1080ec0c3"
   },
   "historical_exact_device_build": {
     "output_dir": "/home/abc/WORK/venus-node-repair/round2/kernel-out",
@@ -73,6 +76,11 @@
       "CONFIG_VENUS_POWERINSIGHT_MODEM": "y",
       "CONFIG_KSU": "m"
     },
-    "device_flash_performed": false
+    "device_flash_performed": false,
+    "source_commit": "63c7d361476740b96a503153244c96f1080ec0c3",
+    "source_worktree": "clean",
+    "build_log": "/home/abc/WORK/android_kernel_xiaomi_sm8350_venus-6.18.65-rom-compat-out/build.log",
+    "build_summary_log": "/home/abc/WORK/android_kernel_xiaomi_sm8350_venus-6.18.65-rom-compat-out/build-final.log",
+    "modules_order_entries": 112
   }
 }
