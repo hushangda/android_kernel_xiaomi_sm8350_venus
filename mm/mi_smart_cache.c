@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Venus SmartCache: fd-level policy ABI from X-Ring's GPL-2.0 mctrl/smart_cache
- * (430688007431c0c69a3c5782c1766b3aee66c8cd), implemented with native 5.4
- * charging, LRU isolation and memcg accounting. No inode/page KABI bits used.
+ * (430688007431c0c69a3c5782c1766b3aee66c8cd), forward-ported to native 6.18 folios. New file-cache charges are routed
+ * to the selected memcg; bounded clean-cache eviction reclassifies old
+ * cache on its next fault. No unsafe in-place charge migration.
  */
 #include <linux/cgroup.h>
 #include <linux/file.h>
@@ -18,12 +19,15 @@
 #include <linux/mi_smart_cache.h>
 #include <linux/mutex.h>
 #include <linux/pagemap.h>
+#include <linux/pagevec.h>
+#include <linux/page_counter.h>
 #include <linux/rcupdate.h>
 #include <linux/sched/signal.h>
 #include <linux/shmem_fs.h>
 #include <linux/slab.h>
 #include <linux/swap.h>
 #include <linux/sysfs.h>
+#include "internal.h"
 
 #define SC_LEVELS 3
 #define SC_MAX_TAGS 4096
@@ -46,8 +50,12 @@ static struct mem_cgroup *sc_groups[SC_LEVELS];
 static unsigned int sc_nr_tags;
 static unsigned int sc_ratio;
 static bool sc_enabled;
-static atomic64_t sc_moved = ATOMIC64_INIT(0);
-static atomic64_t sc_failed = ATOMIC64_INIT(0);
+static atomic64_t sc_evicted = ATOMIC64_INIT(0);
+static atomic64_t sc_deferred = ATOMIC64_INIT(0);
+static atomic64_t sc_routed = ATOMIC64_INIT(0);
+static atomic64_t sc_fallback = ATOMIC64_INIT(0);
+static atomic64_t sc_protected = ATOMIC64_INIT(0);
+static bool sc_debug;
 
 static struct sc_tag *sc_find_locked(struct inode *inode)
 {
@@ -120,19 +128,6 @@ static struct mem_cgroup *sc_get_group(unsigned int level)
 	return memcg;
 }
 
-struct mem_cgroup *mi_smart_cache_charge_target(struct page *page)
-{
-	struct address_space *mapping;
-
-	if (!READ_ONCE(sc_enabled) || !PageLocked(page) || PageAnon(page) ||
-	    PageSwapBacked(page) || PageHuge(page))
-		return NULL;
-	mapping = page_mapping(page);
-	if (!mapping || !mapping->host || !S_ISREG(mapping->host->i_mode))
-		return NULL;
-	return sc_get_group(sc_inode_level(mapping->host));
-}
-
 /* Level 1 gets first claim on the global budget, followed by levels 2 and 3. */
 static unsigned long sc_budget(unsigned long total, unsigned int ratio,
 			       unsigned long *usage, unsigned long *max,
@@ -151,48 +146,86 @@ static unsigned long sc_budget(unsigned long total, unsigned int ratio,
 	return 0;
 }
 
-bool mi_smart_cache_protect(struct page *page, int priority)
+static unsigned long sc_group_budget_locked(struct pglist_data *pgdat,
+					     unsigned int level)
+{
+	unsigned long usage[SC_LEVELS] = {}, max_pages[SC_LEVELS] = {};
+	unsigned int i;
+
+	for (i = 0; i < SC_LEVELS; i++) {
+		if (!sc_groups[i])
+			continue;
+		/* Real hierarchical charge, including cache not yet on LRU. */
+		usage[i] = page_counter_read(&sc_groups[i]->memory);
+		max_pages[i] = mi_memcg_data(sc_groups[i])->sc_max_pages;
+	}
+	return sc_budget(node_page_state(pgdat, NR_ACTIVE_FILE) +
+			 node_page_state(pgdat, NR_INACTIVE_FILE),
+			 sc_ratio, usage, max_pages, level);
+}
+
+struct mem_cgroup *mi_smart_cache_charge_target(struct address_space *mapping,
+					       struct folio *folio)
+{
+	struct mem_cgroup *target = NULL;
+	unsigned long flags, budget, usage;
+	unsigned int level;
+
+	if (!READ_ONCE(sc_enabled) || !mapping || !mapping->host ||
+	    !S_ISREG(mapping->host->i_mode) || shmem_mapping(mapping) ||
+	    IS_DAX(mapping->host) || folio_test_anon(folio) ||
+	    folio_test_swapbacked(folio) || folio_test_hugetlb(folio))
+		return NULL;
+	level = sc_inode_level(mapping->host);
+	if (!level || level > SC_LEVELS)
+		return NULL;
+	spin_lock_irqsave(&sc_lock, flags);
+	if (!sc_enabled || !sc_groups[level - 1])
+		goto out;
+	budget = sc_group_budget_locked(folio_pgdat(folio), level);
+	usage = page_counter_read(&sc_groups[level - 1]->memory);
+	if (usage <= budget && folio_nr_pages(folio) <= budget - usage &&
+	    css_tryget_online(&sc_groups[level - 1]->css))
+		target = sc_groups[level - 1];
+out:
+	spin_unlock_irqrestore(&sc_lock, flags);
+	return target;
+}
+
+void mi_smart_cache_account_charge(unsigned int pages, bool success)
+{
+	atomic64_add(pages, success ? &sc_routed : &sc_fallback);
+}
+
+bool mi_smart_cache_protect(struct folio *folio, int priority)
 {
 	struct mem_cgroup *memcg;
 	struct address_space *mapping;
-	struct pglist_data *pgdat = page_pgdat(page);
-	unsigned long usage[SC_LEVELS] = { 0 }, max[SC_LEVELS] = { 0 };
 	unsigned long flags, budget;
-	unsigned int level, i;
+	unsigned int level;
 	bool protect = false;
 
-	/* Ordinary cache remains reclaimable at urgent priorities (1 and 0). */
-	if (!READ_ONCE(sc_enabled) || priority <= 1 || PageAnon(page) ||
-	    PageSwapBacked(page))
+	/* Global reclaim only, and never block urgent reclaim. */
+	if (!READ_ONCE(sc_enabled) || priority <= 1 ||
+	    folio_test_anon(folio) || folio_test_swapbacked(folio) ||
+	    folio_test_dirty(folio) || folio_test_writeback(folio))
 		return false;
-	mapping = page_mapping(page);
+	mapping = folio_mapping(folio);
 	if (!mapping || !mapping->host)
 		return false;
 	level = sc_inode_level(mapping->host);
-	if (!level)
+	if (!level || level > SC_LEVELS)
 		return false;
-	/* Page lock + LRU isolation, supplied by shrink_page_list, pins charge. */
-	memcg = page->mem_cgroup;
+	memcg = folio_memcg(folio);
 	spin_lock_irqsave(&sc_lock, flags);
-	if (!READ_ONCE(sc_enabled) || sc_groups[level - 1] != memcg)
+	if (!sc_enabled || !memcg || sc_groups[level - 1] != memcg)
 		goto out;
-	for (i = 0; i < SC_LEVELS; i++) {
-		struct lruvec *lruvec;
-
-		if (!sc_groups[i])
-			continue;
-		lruvec = mem_cgroup_lruvec(sc_groups[i], pgdat);
-		usage[i] = lruvec_page_state(lruvec, NR_ACTIVE_FILE) +
-			lruvec_page_state(lruvec, NR_INACTIVE_FILE);
-		max[i] = mi_memcg_data(sc_groups[i])->sc_max_pages;
-	}
-	budget = sc_budget(node_page_state(pgdat, NR_ACTIVE_FILE) +
-			   node_page_state(pgdat, NR_INACTIVE_FILE),
-			   sc_ratio, usage, max, level);
-	/* Over-budget groups are reclaimable until their real charge fits. */
-	protect = budget && usage[level - 1] <= budget;
+	budget = sc_group_budget_locked(folio_pgdat(folio), level);
+	protect = budget && page_counter_read(&memcg->memory) <= budget;
 out:
 	spin_unlock_irqrestore(&sc_lock, flags);
+	if (protect)
+		atomic64_add(folio_nr_pages(folio), &sc_protected);
 	return protect;
 }
 
@@ -232,69 +265,60 @@ static int sc_tag_inode(struct inode *inode, unsigned int level)
 	return ret;
 }
 
-static bool sc_page_in_cache_group(struct page *page)
+/*
+ * Linux 6.18 removed general live memcg charge migration. Reclassify clean,
+ * unmapped, unused cache by native eviction; a subsequent file read will
+ * charge the new group. Never truncate, unmap, writeback or move live pages.
+ * Bound work per fd; busy/dirty cache remains valid and naturally ages out.
+ */
+static int sc_reclassify_mapping(struct address_space *mapping,
+				 struct mem_cgroup *to, bool untag)
 {
-	struct mem_cgroup *memcg;
-	bool result = false;
-
-	rcu_read_lock();
-	memcg = page_memcg_rcu(page);
-	if (memcg)
-		result = READ_ONCE(mi_memcg_data(memcg)->sc_level) != 0;
-	rcu_read_unlock();
-	return result;
-}
-
-static int sc_migrate_mapping(struct address_space *mapping,
-			      struct mem_cgroup *to, bool untag)
-{
-	struct mem_cgroup *source = NULL;
-	struct page *pages[SC_BATCH];
+	struct folio_batch batch;
 	pgoff_t index = 0;
-	unsigned long deadline = jiffies + msecs_to_jiffies(5000);
-	unsigned int nr, i;
-	int ret = 0;
+	unsigned long deadline = jiffies + msecs_to_jiffies(500);
+	unsigned long scanned = 0;
+	unsigned int i, nr;
+	bool stop = false;
 
-	lru_add_drain_all();
-	do {
-		nr = find_get_pages_range(mapping, &index, (pgoff_t)-1,
-					  SC_BATCH, pages);
+	folio_batch_init(&batch);
+	while (!stop && (nr = filemap_get_folios(mapping, &index, (pgoff_t)-1,
+						 &batch))) {
 		for (i = 0; i < nr; i++) {
-			struct page *page = pages[i];
-			int err;
+			struct folio *folio = batch.folios[i];
+			struct mem_cgroup *from;
+			unsigned int pages = folio_nr_pages(folio);
+			long evicted = 0;
 
-			if (fatal_signal_pending(current)) {
-				ret = -EINTR;
+			if (scanned >= 4096 || time_after_eq(jiffies, deadline) ||
+			    fatal_signal_pending(current)) {
+				stop = true;
 				break;
 			}
-			if (time_after_eq(jiffies, deadline)) {
-				ret = -ETIMEDOUT;
-				break;
+			scanned += pages;
+			if (!folio_trylock(folio)) {
+				atomic64_add(pages, &sc_deferred);
+				continue;
 			}
-			/* The scan starts at zero; each THP is moved at its head. */
-			if (PageTail(page) || page_mapping(page) != mapping ||
-			    (untag && !sc_page_in_cache_group(page)))
-				goto put;
-			err = mi_smart_cache_move_page(page, to, &source);
-			if (err < 0) {
-				atomic64_inc(&sc_failed);
-				if (!ret)
-					ret = err;
-			} else if (err > 0) {
-				atomic64_add(err, &sc_moved);
+			from = folio_memcg(folio);
+			if (folio_mapping(folio) == mapping && from && from != to &&
+			    (!untag || READ_ONCE(mi_memcg_data(from)->sc_level))) {
+				if (!folio_mapped(folio) && !folio_test_dirty(folio) &&
+				    !folio_test_writeback(folio))
+					evicted = mapping_evict_folio(mapping, folio);
+				if (evicted > 0)
+					atomic64_add(evicted, &sc_evicted);
+				else
+					atomic64_add(pages, &sc_deferred);
 			}
-put:
-			put_page(pages[i]);
+			folio_unlock(folio);
 		}
-		if (i < nr) {
-			while (i < nr)
-				put_page(pages[i++]);
-			break;
-		}
+		folio_batch_release(&batch);
 		cond_resched();
-	} while (nr && index && index != (pgoff_t)-1);
-	mi_smart_cache_move_end(&source);
-	return ret;
+		if (index == (pgoff_t)-1)
+			break;
+	}
+	return 0;
 }
 
 struct sc_command {
@@ -332,8 +356,13 @@ static struct file *sc_get_file(int fd)
 	struct file *file = fget(fd);
 	unsigned int depth;
 
-	if (!file)
+		if (!file)
 		return ERR_PTR(-EBADF);
+	if (!(file->f_mode & FMODE_READ) || (file->f_mode & FMODE_PATH) ||
+	    !S_ISREG(file_inode(file)->i_mode)) {
+		fput(file);
+		return ERR_PTR(-EOPNOTSUPP);
+	}
 	for (depth = 0; file_inode(file)->i_sb->s_magic == OVERLAYFS_SUPER_MAGIC;
 	     depth++) {
 		struct file *real;
@@ -402,8 +431,11 @@ static ssize_t file_store(struct kobject *kobj, struct kobj_attribute *attr,
 			break;
 		}
 		ret = sc_tag_inode(mapping->host, level);
+		if (!ret && READ_ONCE(sc_debug))
+			pr_info_ratelimited("smart_cache: tag inode=%lu level=%u\n",
+					    mapping->host->i_ino, level);
 		if (!ret && (!level || READ_ONCE(sc_enabled)))
-			ret = sc_migrate_mapping(mapping, to, !level);
+			ret = sc_reclassify_mapping(mapping, to, !level);
 		if (!ret && level && READ_ONCE(mi_memcg_data(to)->sc_dying))
 			ret = -ENODEV;
 		if (level)
@@ -464,17 +496,39 @@ static ssize_t stat_show(struct kobject *kobj, struct kobj_attribute *attr,
 			 char *buf)
 {
 	return scnprintf(buf, PAGE_SIZE,
-		"tags %u\nmigration_pages %lld\nmigration_failures %lld\n",
-		READ_ONCE(sc_nr_tags), atomic64_read(&sc_moved),
-		atomic64_read(&sc_failed));
+		"tags %u\nrouted_pages %lld\ncharge_fallback_pages %lld\n"
+		"reclassified_evicted_pages %lld\nreclassification_deferred_pages %lld\n"
+		"protected_pages %lld\n",
+		READ_ONCE(sc_nr_tags), atomic64_read(&sc_routed),
+		atomic64_read(&sc_fallback), atomic64_read(&sc_evicted),
+		atomic64_read(&sc_deferred), atomic64_read(&sc_protected));
 }
 
+static ssize_t debug_log_enable_show(struct kobject *k, struct kobj_attribute *a,
+				     char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(sc_debug));
+}
+
+static ssize_t debug_log_enable_store(struct kobject *k, struct kobj_attribute *a,
+				     const char *buf, size_t count)
+{
+	bool value;
+	int ret = kstrtobool(buf, &value);
+
+	if (ret)
+		return ret;
+	WRITE_ONCE(sc_debug, value);
+	return count;
+}
+static struct kobj_attribute debug_attr = __ATTR_RW(debug_log_enable);
 static struct kobj_attribute file_attr = __ATTR_WO(file);
 static struct kobj_attribute enable_attr = __ATTR_RW(enable);
 static struct kobj_attribute ratio_attr = __ATTR_RW(ratio);
 static struct kobj_attribute stat_attr = __ATTR_RO(stat);
 static struct attribute *sc_attrs[] = {
-	&file_attr.attr, &enable_attr.attr, &ratio_attr.attr, &stat_attr.attr, NULL
+	&file_attr.attr, &enable_attr.attr, &ratio_attr.attr, &stat_attr.attr,
+	&debug_attr.attr, NULL
 };
 static const struct attribute_group sc_attr_group = { .attrs = sc_attrs };
 

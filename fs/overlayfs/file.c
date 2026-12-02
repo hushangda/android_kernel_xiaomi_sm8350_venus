@@ -195,6 +195,23 @@ static struct file *ovl_real_file(const struct file *file)
 	return ovl_real_file_path(file, &realpath);
 }
 
+#ifdef CONFIG_XIAOMI_SMART_CACHE
+struct file *ovl_smart_cache_real_file(struct file *file);
+struct file *ovl_smart_cache_real_file(struct file *file)
+{
+	struct file *real;
+
+	if (!S_ISREG(file_inode(file)->i_mode) ||
+	    (file->f_mode & FMODE_PATH) || !file->private_data)
+		return ERR_PTR(-EOPNOTSUPP);
+	real = ovl_real_file(file);
+	if (!IS_ERR(real))
+		get_file(real);
+	return real;
+}
+EXPORT_SYMBOL_GPL(ovl_smart_cache_real_file);
+#endif
+
 static int ovl_open(struct inode *inode, struct file *file)
 {
 	struct dentry *dentry = file_dentry(file);

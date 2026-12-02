@@ -5790,9 +5790,18 @@ static vm_fault_t do_fault_around(struct vm_fault *vmf)
 }
 
 /* Return true if we should do read fault-around, false otherwise */
+#ifdef CONFIG_XIAOMI_DYNAMIC_READAHEAD
+extern bool mi_fault_around_enabled(void);
+#endif
+
 static inline bool should_fault_around(struct vm_fault *vmf)
 {
 	bool should_around = true;
+
+#ifdef CONFIG_XIAOMI_DYNAMIC_READAHEAD
+	if (!mi_fault_around_enabled())
+		return false;
+#endif
 	/* No ->map_pages?  No way to fault around... */
 	if (!vmf->vma->vm_ops->map_pages)
 		return false;

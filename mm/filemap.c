@@ -36,6 +36,7 @@
 #include <linux/cpuset.h>
 #include <linux/hugetlb.h>
 #include <linux/memcontrol.h>
+#include <linux/mi_smart_cache.h>
 #include <linux/cleancache.h>
 #include <linux/shmem_fs.h>
 #include <linux/rmap.h>
@@ -1017,7 +1018,12 @@ int filemap_add_folio(struct address_space *mapping, struct folio *folio,
 
 	trace_android_vh_filemap_add_folio(mapping, folio, index);
 
-	ret = mem_cgroup_charge(folio, NULL, gfp);
+#ifdef CONFIG_XIAOMI_SMART_CACHE
+	if (!kernel_file)
+		ret = mi_smart_cache_charge(mapping, folio, gfp);
+	else
+#endif
+		ret = mem_cgroup_charge(folio, NULL, gfp);
 	if (kernel_file)
 		set_active_memcg(tmp);
 	if (ret)

@@ -18,6 +18,7 @@
 #include <linux/module.h>
 #include <linux/memcontrol.h>
 #include <linux/mi_memcg.h>
+#include <linux/mi_mtmr.h>
 #include <linux/kernel.h>
 #include <linux/bio.h>
 #include <linux/completion.h>
@@ -47,6 +48,22 @@
 static DEFINE_IDR(zram_index_idr);
 /* idr index must be protected */
 static DEFINE_MUTEX(zram_index_mutex);
+#ifdef CONFIG_XIAOMI_MI_MTMR
+/* Read the native live slot gauge, not a cumulative write counter. */
+u64 mi_mtmr_zram_resident_huge(void)
+{
+	struct zram *zram;
+	int id;
+	u64 pages = 0;
+
+	mutex_lock(&zram_index_mutex);
+	idr_for_each_entry(&zram_index_idr, zram, id)
+		pages += max_t(s64, 0, atomic64_read(&zram->stats.huge_pages));
+	mutex_unlock(&zram_index_mutex);
+	return pages;
+}
+#endif
+
 
 static int zram_major;
 static const char *default_compressor = CONFIG_ZRAM_DEF_COMP;
@@ -3319,8 +3336,12 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index,
 	mem = kmap_local_page(page);
 	same_filled = page_same_filled(mem, &element);
 	kunmap_local(mem);
-	if (same_filled)
-		return write_same_filled_page(zram, element, index, source_page);
+	if (same_filled) {
+		ret = write_same_filled_page(zram, element, index, source_page);
+		if (!ret)
+			mi_mtmr_zram_sample(false);
+		return ret;
+	}
 
 	zstrm = zcomp_stream_get(zram->comps[ZRAM_PRIMARY_COMP]);
 	mem = kmap_local_page(page);
@@ -3336,7 +3357,10 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index,
 
 	if (comp_len >= huge_class_size) {
 		zcomp_stream_put(zstrm);
-		return write_incompressible_page(zram, page, index, source_page);
+		ret = write_incompressible_page(zram, page, index, source_page);
+		if (!ret)
+			mi_mtmr_zram_sample(true);
+		return ret;
 	}
 
 	handle = zs_malloc(zram->mem_pool, comp_len,
@@ -3366,6 +3390,8 @@ static int zram_write_page(struct zram *zram, struct page *page, u32 index,
 	/* Update stats */
 	atomic64_inc(&zram->stats.pages_stored);
 	atomic64_add(comp_len, &zram->stats.compr_data_size);
+	if (!ret)
+		mi_mtmr_zram_sample(false);
 
 	return ret;
 }

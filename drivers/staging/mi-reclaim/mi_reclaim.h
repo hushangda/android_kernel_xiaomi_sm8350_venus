@@ -52,6 +52,7 @@ typedef struct global_reclaim_page {
 	unsigned long anon_up_threshold;
 	unsigned long file_up_threshold;
 	u64           total_spent_time;
+	u64           last_spent_time;
 	u64           total_reclaim_pages;
 	u64           total_reclaim_times;
 	spinlock_t    reclaim_lock;

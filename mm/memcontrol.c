@@ -28,6 +28,7 @@
 #include <linux/cgroup-defs.h>
 #include <linux/page_counter.h>
 #include <linux/memcontrol.h>
+#include <linux/mi_smart_cache.h>
 #include <linux/mi_memcg.h>
 #include <linux/cgroup.h>
 #include <linux/cpuset.h>
@@ -3992,6 +3993,7 @@ static void mem_cgroup_css_offline(struct cgroup_subsys_state *css)
 {
 	struct mem_cgroup *memcg = mem_cgroup_from_css(css);
 
+	mi_smart_cache_offline(memcg);
 	mi_memcg_offline(memcg);
 	trace_android_vh_mem_cgroup_css_offline(css, memcg);
 	memcg1_css_offline(memcg);
@@ -4886,6 +4888,31 @@ static int charge_memcg(struct folio *folio, struct mem_cgroup *memcg,
 out:
 	return ret;
 }
+
+#ifdef CONFIG_XIAOMI_SMART_CACHE
+int mi_smart_cache_charge(struct address_space *mapping, struct folio *folio,
+			  gfp_t gfp)
+{
+	struct mem_cgroup *target;
+	int ret;
+
+	if (mem_cgroup_disabled())
+		return 0;
+	target = mi_smart_cache_charge_target(mapping, folio);
+	if (target) {
+		/* Optional cache placement must not cause extra direct reclaim
+		 * or consume emergency reserves on an otherwise valid read. */
+		ret = charge_memcg(folio, target,
+			(gfp & ~(__GFP_DIRECT_RECLAIM | __GFP_NOFAIL |
+				 __GFP_MEMALLOC)) | __GFP_NOMEMALLOC);
+		css_put(&target->css);
+		mi_smart_cache_account_charge(folio_nr_pages(folio), !ret);
+		if (!ret)
+			return 0;
+	}
+	return mem_cgroup_charge(folio, NULL, gfp);
+}
+#endif
 
 int __mem_cgroup_charge(struct folio *folio, struct mm_struct *mm, gfp_t gfp)
 {

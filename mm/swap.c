@@ -15,6 +15,7 @@
  */
 
 #include <linux/mm.h>
+#include <linux/mi_mtmr.h>
 #include <linux/sched.h>
 #include <linux/kernel_stat.h>
 #include <linux/swap.h>
@@ -459,6 +460,7 @@ void folio_mark_accessed(struct folio *folio)
 {
 	if (folio_test_dropbehind(folio))
 		return;
+	mi_mtmr_access(folio, !lru_gen_enabled());
 	if (lru_gen_enabled()) {
 		lru_gen_inc_refs(folio);
 		return;

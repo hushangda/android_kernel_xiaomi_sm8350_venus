@@ -13,6 +13,8 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/mm.h>
+#include <linux/mi_mtmr.h>
+#include <linux/sizes.h>
 #include <linux/sched/mm.h>
 #include <linux/module.h>
 #include <linux/gfp.h>
@@ -39,6 +41,7 @@
 #include <linux/kthread.h>
 #include <linux/freezer.h>
 #include <linux/memcontrol.h>
+#include <linux/mi_smart_cache.h>
 #include <linux/migrate.h>
 #include <linux/delayacct.h>
 #include <linux/sysctl.h>
@@ -1259,6 +1262,10 @@ retry:
 			goto activate_locked;
 
 		if (!sc->may_unmap && folio_mapped(folio))
+			goto keep_locked;
+
+		if (!cgroup_reclaim(sc) &&
+		    mi_smart_cache_protect(folio, sc->priority))
 			goto keep_locked;
 
 		/*
@@ -2846,6 +2853,11 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 
 out:
 	trace_android_vh_tune_scan_type(&scan_balance);
+	if (!cgroup_reclaim(sc) && !current_is_kswapd() && !sc->proactive &&
+	    sc->priority >= DEF_PRIORITY - 2 && scan_balance == SCAN_FRACT &&
+	    lruvec_page_state(lruvec, NR_INACTIVE_FILE) > (SZ_16M >> PAGE_SHIFT) &&
+	    mi_mtmr_scene_file_first())
+		scan_balance = SCAN_FILE;
 	if (xiaomi_reclaim_mask(sc))
 		scan_balance = xiaomi_reclaim_file(sc) ? SCAN_FILE : SCAN_ANON;
 	for_each_evictable_lru(lru) {
@@ -7061,6 +7073,7 @@ unsigned long try_to_free_pages(struct zonelist *zonelist, int order,
 
 	trace_android_vh_direct_reclaim_end(prio);
 	trace_mm_vmscan_direct_reclaim_end(nr_reclaimed);
+	mi_mtmr_direct_reclaim_done(nr_reclaimed);
 	set_task_reclaim_state(current, NULL);
 
 	return nr_reclaimed;

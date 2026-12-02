@@ -1498,6 +1498,79 @@ config XIAOMI_OCTVM_MEMSW_STATE
 	  threshold ioctls and poll/read notifications. No automatic reclaim
 	  or freezing is performed by this device.
 
+config XIAOMI_MI_MEMORY_MONITOR
+	bool "Xiaomi ROM native reclaim latency monitor"
+	depends on MEMCG && TRACEPOINTS && SYSFS && CPU_FREQ
+	default n
+	help
+	  Built-in reclaim/kswapd measurement and scene history interface
+	  for Xiaomi ROMs. Uses real native tracepoints; does not tune
+	  reclaim, force CPU frequency or change task scheduling policy.
+
+config XIAOMI_RSS_MONITOR
+	bool "Xiaomi ROM bounded process RSS event monitor"
+	depends on MEMCG && TRACEPOINTS && PROC_FS && NET
+	default n
+	help
+	  Restore the RSS_MONITOR generic netlink family and proc controls.
+	  Track actual memory counters with bounded storage and rate limits.
+	  The monitor stays disabled until privileged userspace enables it.
+
+config XIAOMI_MEM_FAULT_EVENTS
+	bool "Xiaomi ROM memory fault notification coordinator"
+	depends on SYSFS
+	default n
+	help
+	  Provide the blocking memory-fault event and ACK ABI for measured
+	  native allocation faults, with bounded lifetime and no allocation
+	  or synchronous userspace wait on the allocator hot path.
+
+config XIAOMI_SMART_CACHE
+	bool "Xiaomi native SmartCache file-cache policy"
+	depends on XIAOMI_MEMCG_RECLAIM && MEMCG && SYSFS
+	depends on !OVERLAY_FS || OVERLAY_FS=y
+	default n
+	help
+	  Route tagged file cache to designated native memory cgroups and
+	  protect within a bounded budget under nonurgent global reclaim.
+	  Existing clean cache is safely reclassified on its next read.
+
+config XIAOMI_MTHP_COMPACT
+	bool "Xiaomi mTHP background compaction policy"
+	depends on SYSFS && TRANSPARENT_HUGEPAGE && COMPACTION
+	default n
+	help
+	  Use real CPU utilization, available memory and external
+	  fragmentation to request native kcompactd work for enabled mTHP
+	  orders. Disabled until userspace requests it.
+
+config XIAOMI_MI_MEMPOOL
+	bool "Xiaomi native bounded memory reserve"
+	depends on SYSFS && MMU
+	default n
+	help
+	  Maintain a small, shrinker-reclaimable normal page reserve for core
+	  processes and low-latency scenes. Release pages through the native
+	  free path and retry the original allocation without bypassing
+	  zone, cpuset, memcg, page owner, or KASAN rules.
+
+config XIAOMI_DYNAMIC_READAHEAD
+	bool "Xiaomi dynamic read fault-around control"
+	depends on MMU && SYSFS
+	default n
+	help
+	  Expose the Xiaomi ROM fault_around switch and apply it to native
+	  read fault-around. Demand faults remain unchanged.
+
+config XIAOMI_LOW_LAT_MEM_DFX
+	bool "Xiaomi ROM allocation latency diagnostics"
+	depends on XIAOMI_MEM_FAULT_EVENTS && ANDROID_VENDOR_HOOKS && CMA && DMABUF_HEAPS
+	default n
+	help
+	  Observe native allocation slowpath, direct reclaim, CMA and
+	  DMA heap timings during ROM scenes. Does not reserve pages or
+	  change allocation policy; the donor's pool is not implemented.
+
 config XIAOMI_MIMD_MEMCG_RECLAIM
 	bool "Xiaomi MIMD per-memcg reclaim"
 	depends on XIAOMI_MEMCG_RECLAIM
@@ -1511,3 +1584,12 @@ config XIAOMI_MIMD_MEMCG_RECLAIM
 source "mm/damon/Kconfig"
 
 endmenu
+
+config XIAOMI_MI_MTMR
+	bool "Xiaomi native bounded MTMR memory policies"
+	depends on SYSFS && MMU && SWAP && XIAOMI_MEMCG_RECLAIM && ZRAM=y
+	default n
+	help
+	  Native cache candidate tracking, clean-cache reclaim, scene-sensitive
+	  direct reclaim, VIP reference hints, ZRAM incompressibility sampling
+	  and pressure-gated native reclaim workers.

@@ -47,6 +47,7 @@
 #include <linux/mmu_notifier.h>
 #include <linux/migrate.h>
 #include <linux/sched/mm.h>
+#include <linux/mi_mempool.h>
 #include <linux/page_owner.h>
 #include <linux/page_pinner.h>
 #include <linux/page_table_check.h>
@@ -5096,6 +5097,7 @@ __alloc_pages_slowpath(gfp_t gfp_mask, unsigned int order,
 	u64 stime = 0;
 	bool should_alloc_retry = false;
 	unsigned long direct_reclaim_retries = 0;
+	bool mi_pool_tried = false;
 
 	if (unlikely(nofail)) {
 		/*
@@ -5292,6 +5294,16 @@ retry:
 		ac->migratetype, ac->preferred_zoneref->zone, &page, &should_alloc_retry);
 	if (should_alloc_retry)
 		goto retry;
+
+	if (!mi_pool_tried) {
+		mi_pool_tried = true;
+		if (mi_mempool_release_for_alloc(gfp_mask, order)) {
+			page = get_page_from_freelist(gfp_mask, order, alloc_flags, ac);
+			mi_mempool_retry_result(order, !!page);
+			if (page)
+				goto got_pg;
+		}
+	}
 
 	if (direct_reclaim_retries < ULONG_MAX)
 		direct_reclaim_retries++;

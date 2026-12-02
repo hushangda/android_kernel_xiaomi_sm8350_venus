@@ -121,6 +121,7 @@
 #include <linux/backing-dev.h>
 #include <linux/task_io_accounting_ops.h>
 #include <linux/pagemap.h>
+#include <linux/mi_mtmr.h>
 #include <linux/psi.h>
 #include <linux/syscalls.h>
 #include <linux/file.h>
@@ -316,6 +317,7 @@ void page_cache_ra_unbounded(struct readahead_control *ractl,
 			i = ractl->_index + ractl->_nr_pages - index;
 			continue;
 		}
+		mi_mtmr_track(folio, MI_MTMR_RA);
 		if (i == mark)
 			folio_set_readahead(folio);
 		ractl->_workingset |= folio_test_workingset(folio);
@@ -519,6 +521,7 @@ static inline int ra_alloc_folio(struct readahead_control *ractl, pgoff_t index,
 		return err;
 	}
 
+	mi_mtmr_track(folio, MI_MTMR_RA);
 	ractl->_nr_pages += 1UL << order;
 	ractl->_workingset |= folio_test_workingset(folio);
 	return 0;
@@ -884,6 +887,7 @@ void readahead_expand(struct readahead_control *ractl,
 			folio_put(folio);
 			return;
 		}
+		mi_mtmr_track(folio, MI_MTMR_RA);
 		if (unlikely(folio_test_workingset(folio)) &&
 				!ractl->_workingset) {
 			ractl->_workingset = true;
@@ -914,6 +918,7 @@ void readahead_expand(struct readahead_control *ractl,
 			folio_put(folio);
 			return;
 		}
+		mi_mtmr_track(folio, MI_MTMR_RA);
 		if (unlikely(folio_test_workingset(folio)) &&
 				!ractl->_workingset) {
 			ractl->_workingset = true;

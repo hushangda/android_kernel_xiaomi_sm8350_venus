@@ -107,6 +107,14 @@ obj-$(CONFIG_MEMCG) += memcontrol.o vmpressure.o
 obj-$(CONFIG_XIAOMI_MEMCG_RECLAIM) += mi_memcg.o mi_memcg_core.o mi_memcg_policy.o
 obj-$(CONFIG_XIAOMI_MIMD_MEMCG_RECLAIM) += mi_memcg_mimd.o
 obj-$(CONFIG_XIAOMI_OCTVM_MEMSW_STATE) += mi_memsw_state.o
+obj-$(CONFIG_XIAOMI_MI_MEMORY_MONITOR) += mi_memory_monitor.o
+obj-$(CONFIG_XIAOMI_RSS_MONITOR) += rss_monitor.o
+obj-$(CONFIG_XIAOMI_MEM_FAULT_EVENTS) += mi_mem_fault_events.o
+obj-$(CONFIG_XIAOMI_LOW_LAT_MEM_DFX) += mi_low_lat_mem_dfx.o
+obj-$(CONFIG_XIAOMI_DYNAMIC_READAHEAD) += dynamic_readahead.o
+obj-$(CONFIG_XIAOMI_MI_MEMPOOL) += mi_mempool.o
+obj-$(CONFIG_XIAOMI_MTHP_COMPACT) += mi_mthp_compact.o
+obj-$(CONFIG_XIAOMI_SMART_CACHE) += mi_smart_cache.o
 ifdef CONFIG_SWAP
 obj-$(CONFIG_MEMCG) += swap_cgroup.o
 endif
@@ -157,3 +165,5 @@ obj-$(CONFIG_SHRINKER_DEBUG) += shrinker_debug.o
 obj-$(CONFIG_EXECMEM) += execmem.o
 obj-$(CONFIG_TMPFS_QUOTA) += shmem_quota.o
 obj-$(CONFIG_PT_RECLAIM) += pt_reclaim.o
+
+obj-$(CONFIG_XIAOMI_MI_MTMR) += mi_mtmr.o

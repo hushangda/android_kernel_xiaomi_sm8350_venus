@@ -197,6 +197,7 @@ end_reclaim:
 	pg_mi_reclaim->page_reclaim.total_reclaim_pages += reclaim_pages;
 	pg_mi_reclaim->page_reclaim.total_reclaim_times++;
 	pg_mi_reclaim->page_reclaim.total_spent_time += spent_time;
+	pg_mi_reclaim->page_reclaim.last_spent_time = spent_time;
 	pg_mi_reclaim->page_reclaim.nr_reclaim = DEFAULT_ONCE_RECLAIM_PAGES;
 	pg_mi_reclaim->need_reclaim = false;
 	spin_unlock(&pg_mi_reclaim->page_reclaim.reclaim_lock);
@@ -501,12 +502,42 @@ static MI_RECLAIM_ATTR(debug, MI_RECLAIM_MODE_RW, debug_show, debug_store);
 static MI_RECLAIM_ATTR(config, MI_RECLAIM_MODE_RW, config_show, config_store);
 static MI_RECLAIM_ATTR(stat, MI_RECLAIM_MODE_RO, stat_show, NULL);
 
+/* Report the subset of donor info fields backed by our actual reclaim worker.
+ * Other donor policy knobs are deliberately not advertised as implemented.
+ */
+static ssize_t info_show(struct kobject *kobj, struct kobj_attribute *attr,
+			 char *buf)
+{
+	u64 count, pages, total, last, avg;
+	global_reclaim_page_t *r = &pg_mi_reclaim->page_reclaim;
+
+	spin_lock(&r->reclaim_lock);
+	count = r->total_reclaim_times;
+	pages = r->total_reclaim_pages;
+	total = r->total_spent_time;
+	last = r->last_spent_time;
+	spin_unlock(&r->reclaim_lock);
+	avg = count ? div64_u64(total, count) : 0;
+
+	return sysfs_emit(buf,
+		"| [Global Reclaim Stats]|\n"
+		"| reclaim_times: %llu\n"
+		"| total_reclaim: %llu pages\n"
+		"| total_reclaim_time: %llu ms\n"
+		"| avg_reclaim_time: %llu ms\n"
+		"| last_reclaim_time: %llu ms\n",
+		count, pages, div_u64(total, NSEC_PER_MSEC),
+		div_u64(avg, NSEC_PER_MSEC), div_u64(last, NSEC_PER_MSEC));
+}
+static MI_RECLAIM_ATTR(info, MI_RECLAIM_MODE_RO, info_show, NULL);
+
 static struct attribute *mi_reclaim_attrs[] = {
 	&kobj_attr_enable.attr,
 	&kobj_attr_event.attr,
 	&kobj_attr_debug.attr,
 	&kobj_attr_config.attr,
 	&kobj_attr_stat.attr,
+	&kobj_attr_info.attr,
 	NULL,
 };
 

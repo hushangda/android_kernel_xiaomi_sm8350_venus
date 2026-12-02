@@ -53,6 +53,7 @@
  */
 
 #include <linux/mm.h>
+#include <linux/mi_mtmr.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/task.h>
 #include <linux/pagemap.h>
@@ -1779,6 +1780,7 @@ static __always_inline void __folio_remove_rmap(struct folio *folio,
 	 */
 
 	trace_android_vh_folio_remove_rmap(folio, page, nr_pages, level);
+	mi_mtmr_track(folio, MI_MTMR_NOMAP);
 	munlock_vma_folio(folio, vma);
 }
 
