@@ -280,6 +280,9 @@ void iostat_update_and_unbind_ctx(struct bio *bio)
 	enum iostat_lat_type lat_type;
 	bool skip = false;
 
+#ifdef CONFIG_F2FS_XIAOMI_IOSTAT_ENHANCE
+	mi_iostat_enhance_complete(bio, iostat_ctx);
+#endif
 	trace_android_vh_f2fs_iostat_update(iostat_ctx->sbi->sb, bio, &skip);
 	if (op_is_write(bio_op(bio))) {
 		lat_type = bio->bi_opf & REQ_SYNC ?
@@ -303,6 +306,9 @@ void iostat_alloc_and_bind_ctx(struct f2fs_sb_info *sbi,
 	iostat_ctx = mempool_alloc(bio_iostat_ctx_pool, GFP_NOFS);
 	iostat_ctx->sbi = sbi;
 	iostat_ctx->submit_ts = 0;
+#ifdef CONFIG_F2FS_XIAOMI_IOSTAT_ENHANCE
+	iostat_ctx->enhance_start_ns = 0;
+#endif
 	iostat_ctx->type = 0;
 	iostat_ctx->post_read_ctx = ctx;
 	bio->bi_private = iostat_ctx;
@@ -346,6 +352,9 @@ int f2fs_init_iostat(struct f2fs_sb_info *sbi)
 	spin_lock_init(&sbi->iostat_lock);
 	spin_lock_init(&sbi->iostat_lat_lock);
 	sbi->iostat_enable = false;
+#ifdef CONFIG_F2FS_XIAOMI_IOSTAT_ENHANCE
+	sbi->en_iostat_enable = 1;
+#endif
 	sbi->iostat_period_ms = DEFAULT_IOSTAT_PERIOD_MS;
 	sbi->iostat_io_lat = f2fs_kzalloc(sbi, sizeof(struct iostat_lat_info),
 					GFP_KERNEL);

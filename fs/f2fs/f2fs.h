@@ -2098,6 +2098,9 @@ struct f2fs_sb_info {
 	unsigned long long iostat_read_folio_count[NR_PAGE_ORDERS];
 	unsigned long long prev_iostat_read_folio_count[NR_PAGE_ORDERS];
 	bool iostat_enable;
+#ifdef CONFIG_F2FS_XIAOMI_IOSTAT_ENHANCE
+	unsigned int en_iostat_enable;
+#endif
 	unsigned long iostat_next_period;
 	unsigned int iostat_period_ms;
 

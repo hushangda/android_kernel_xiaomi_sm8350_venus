@@ -739,6 +739,14 @@ out:
 		return count;
 	}
 
+#ifdef CONFIG_F2FS_XIAOMI_IOSTAT_ENHANCE
+	if (!strcmp(a->attr.name, "en_iostat_enable")) {
+		if (t > 1)
+			return -EINVAL;
+		WRITE_ONCE(sbi->en_iostat_enable, (unsigned int)t);
+		return count;
+	}
+#endif
 	if (!strcmp(a->attr.name, "iostat_period_ms")) {
 		if (t < MIN_IOSTAT_PERIOD_MS || t > MAX_IOSTAT_PERIOD_MS)
 			return -EINVAL;
@@ -1295,6 +1303,9 @@ F2FS_SBI_GENERAL_RW_ATTR(allocate_section_policy);
 #ifdef CONFIG_F2FS_IOSTAT
 F2FS_SBI_GENERAL_RW_ATTR(iostat_enable);
 F2FS_SBI_GENERAL_RW_ATTR(iostat_period_ms);
+#ifdef CONFIG_F2FS_XIAOMI_IOSTAT_ENHANCE
+F2FS_SBI_GENERAL_RW_ATTR(en_iostat_enable);
+#endif
 #endif
 F2FS_SBI_GENERAL_RW_ATTR(readdir_ra);
 F2FS_SBI_GENERAL_RW_ATTR(max_io_bytes);
@@ -1479,6 +1490,9 @@ static struct attribute *f2fs_attrs[] = {
 #ifdef CONFIG_F2FS_IOSTAT
 	ATTR_LIST(iostat_enable),
 	ATTR_LIST(iostat_period_ms),
+#ifdef CONFIG_F2FS_XIAOMI_IOSTAT_ENHANCE
+	ATTR_LIST(en_iostat_enable),
+#endif
 #endif
 	ATTR_LIST(readdir_ra),
 	ATTR_LIST(max_io_bytes),

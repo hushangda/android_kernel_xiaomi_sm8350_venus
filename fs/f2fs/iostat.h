@@ -42,7 +42,18 @@ struct bio_iostat_ctx {
 	unsigned long submit_ts;
 	enum page_type type;
 	struct bio_post_read_ctx *post_read_ctx;
+#ifdef CONFIG_F2FS_XIAOMI_IOSTAT_ENHANCE
+	u64 enhance_start_ns;
+	u32 enhance_generation;
+	u32 enhance_bytes;
+	u8 enhance_priority;
+#endif
 };
+
+#ifdef CONFIG_F2FS_XIAOMI_IOSTAT_ENHANCE
+void mi_iostat_enhance_submit(struct bio *bio, struct bio_iostat_ctx *ctx);
+void mi_iostat_enhance_complete(struct bio *bio, struct bio_iostat_ctx *ctx);
+#endif
 
 static inline void iostat_update_submit_ctx(struct bio *bio,
 			enum page_type type)
@@ -51,6 +62,9 @@ static inline void iostat_update_submit_ctx(struct bio *bio,
 
 	iostat_ctx->submit_ts = jiffies;
 	iostat_ctx->type = type;
+#ifdef CONFIG_F2FS_XIAOMI_IOSTAT_ENHANCE
+	mi_iostat_enhance_submit(bio, iostat_ctx);
+#endif
 }
 
 static inline struct bio_post_read_ctx *get_post_read_ctx(struct bio *bio)
