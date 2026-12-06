@@ -19,7 +19,8 @@
  * @page_count: Number of pages currently present in the pool
  * @reserved_pages: Number of pages reserved at init for the pool
  * @list_lock: Spinlock for page list in the pool
- * @page_list: List of pages held/reserved in this pool
+ * @page_list: Pages eligible for reclaim
+ * @reserve_list: Protected pages used when the reclaimable list is empty
  */
 struct kgsl_page_pool {
 	unsigned int pool_order;
@@ -27,6 +28,7 @@ struct kgsl_page_pool {
 	unsigned int reserved_pages;
 	spinlock_t list_lock;
 	struct list_head page_list;
+	struct list_head reserve_list;
 };
 
 static struct kgsl_page_pool kgsl_pools[6];
@@ -106,82 +108,61 @@ _kgsl_pool_add_page(struct kgsl_page_pool *pool, struct page *p)
 	}
 
 	spin_lock(&pool->list_lock);
-	list_add_tail(&p->lru, &pool->page_list);
+	if (pool->page_count < pool->reserved_pages) {
+		list_add_tail(&p->lru, &pool->reserve_list);
+	} else {
+		list_add_tail(&p->lru, &pool->page_list);
+		mod_node_page_state(page_pgdat(p), NR_KERNEL_MISC_RECLAIMABLE,
+				    1L << pool->pool_order);
+	}
 	pool->page_count++;
 	spin_unlock(&pool->list_lock);
 
 	trace_kgsl_pool_add_page(pool->pool_order, pool->page_count);
-	mod_node_page_state(page_pgdat(p),  NR_KERNEL_MISC_RECLAIMABLE,
-				(1 << pool->pool_order));
 }
 
-/* Returns a page from specified pool */
+/* All callers consume surplus pages before drawing on the reserve. */
 static struct page *
-_kgsl_pool_get_page(struct kgsl_page_pool *pool)
+_kgsl_pool_get_page(struct kgsl_page_pool *pool, bool allow_reserved)
 {
-	struct page *p = NULL;
+	struct page *p;
 
 	spin_lock(&pool->list_lock);
-
 	p = list_first_entry_or_null(&pool->page_list, struct page, lru);
-	if (p == NULL) {
-		spin_unlock(&pool->list_lock);
-		return NULL;
-	}
-	pool->page_count--;
-	list_del(&p->lru);
-	spin_unlock(&pool->list_lock);
+	if (p)
+		mod_node_page_state(page_pgdat(p), NR_KERNEL_MISC_RECLAIMABLE,
+				    -(1L << pool->pool_order));
+	else if (allow_reserved)
+		p = list_first_entry_or_null(&pool->reserve_list, struct page, lru);
 
-	trace_kgsl_pool_get_page(pool->pool_order, pool->page_count);
-	mod_node_page_state(page_pgdat(p), NR_KERNEL_MISC_RECLAIMABLE,
-				-(1 << pool->pool_order));
+	if (p) {
+		pool->page_count--;
+		list_del(&p->lru);
+		trace_kgsl_pool_get_page(pool->pool_order, pool->page_count);
+	}
+	spin_unlock(&pool->list_lock);
 	return p;
 }
 
-/* Returns the number of pages in all kgsl page pools */
-static int kgsl_pool_size_total(void)
+/* Count base pages, optionally excluding each pool's reclaim reserve. */
+static int kgsl_pool_size(bool reclaimable_only)
 {
 	int i;
 	int total = 0;
 
 	for (i = 0; i < kgsl_num_pools; i++) {
 		struct kgsl_page_pool *kgsl_pool = &kgsl_pools[i];
+		unsigned int count;
 
 		spin_lock(&kgsl_pool->list_lock);
-		total += kgsl_pool->page_count * (1 << kgsl_pool->pool_order);
+		count = kgsl_pool->page_count;
+		if (reclaimable_only)
+			count -= min(count, kgsl_pool->reserved_pages);
+		total += count << kgsl_pool->pool_order;
 		spin_unlock(&kgsl_pool->list_lock);
 	}
 
 	return total;
-}
-
-/*
- * Returns a page from specified pool only if pool
- * currently holds more number of pages than reserved
- * pages.
- */
-static struct page *
-_kgsl_pool_get_nonreserved_page(struct kgsl_page_pool *pool)
-{
-	struct page *p = NULL;
-
-	spin_lock(&pool->list_lock);
-	if (pool->page_count <= pool->reserved_pages) {
-		spin_unlock(&pool->list_lock);
-		return NULL;
-	}
-
-	p = list_first_entry_or_null(&pool->page_list, struct page, lru);
-	if (p == NULL) {
-		spin_unlock(&pool->list_lock);
-		return NULL;
-	}
-	pool->page_count--;
-	list_del(&p->lru);
-	spin_unlock(&pool->list_lock);
-	mod_node_page_state(page_pgdat(p), NR_KERNEL_MISC_RECLAIMABLE,
-			-(1 << pool->pool_order));
-	return p;
 }
 
 /*
@@ -194,8 +175,6 @@ _kgsl_pool_shrink(struct kgsl_page_pool *pool,
 {
 	int j;
 	unsigned int pcount = 0;
-	struct page *(*get_page)(struct kgsl_page_pool *) =
-		_kgsl_pool_get_nonreserved_page;
 
 	if (pool == NULL || num_pages == 0)
 		return pcount;
@@ -203,12 +182,8 @@ _kgsl_pool_shrink(struct kgsl_page_pool *pool,
 	num_pages = (num_pages + (1 << pool->pool_order) - 1) >>
 				pool->pool_order;
 
-	/* This is to ensure that we free reserved pages */
-	if (exit)
-		get_page = _kgsl_pool_get_page;
-
 	for (j = 0; j < num_pages; j++) {
-		struct page *page = get_page(pool);
+		struct page *page = _kgsl_pool_get_page(pool, exit);
 
 		if (!page)
 			break;
@@ -420,7 +395,7 @@ static int kgsl_pool_alloc_page(int *page_size, struct page **pages,
 	}
 
 	pool_idx = kgsl_get_pool_index(order);
-	page = _kgsl_pool_get_page(pool);
+	page = _kgsl_pool_get_page(pool, true);
 
 	/* Allocate a new page if not allocated from pool */
 	if (page == NULL) {
@@ -532,7 +507,7 @@ static void kgsl_pool_free_page(struct page *page)
 #endif
 
 	if (!kgsl_pool_max_pages ||
-			(kgsl_pool_size_total() < kgsl_pool_max_pages)) {
+			(kgsl_pool_size(false) < kgsl_pool_max_pages)) {
 		pool = _kgsl_get_pool_from_order(page_order);
 		if (pool != NULL) {
 			_kgsl_pool_add_page(pool, page);
@@ -559,8 +534,7 @@ static unsigned long
 kgsl_pool_shrink_count_objects(struct shrinker *shrinker,
 					struct shrink_control *sc)
 {
-	/* Return total pool size as everything in pool can be freed */
-	return kgsl_pool_size_total();
+	return kgsl_pool_size(true);
 }
 
 /* Shrinker callback data*/
@@ -606,6 +580,7 @@ static int kgsl_of_parse_mempool(struct kgsl_page_pool *pool,
 
 	spin_lock_init(&pool->list_lock);
 	INIT_LIST_HEAD(&pool->page_list);
+	INIT_LIST_HEAD(&pool->reserve_list);
 
 	kgsl_pool_reserve_pages(pool, node);
 

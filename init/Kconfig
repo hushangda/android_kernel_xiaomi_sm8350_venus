@@ -2376,5 +2376,7 @@ config XIAOMI_XR_QOS_NATIVE
 	help
 	  Provide libxqos explicit task/process QoS ioctls through a bounded
 	  utilization floor, preserving native task and cgroup constraints.
+	  With built-in WALT, privileged explicit level-6 VIP requests also
+	  use the time-limited WALT fair-class low-latency queue.
 	  Does not implement vendor RT/VIP dependency donation or async Binder
 	  donation. No real-time scheduler privilege is granted by the device.

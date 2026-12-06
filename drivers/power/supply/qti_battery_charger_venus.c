@@ -56,6 +56,8 @@
 
 /* Generic definitions */
 #define MAX_STR_LEN			128
+/* Venus briefly asserts USB_ONLINE for about 120-180 ms on cable attach. */
+#define VENUS_USB_ATTACH_MS		300
 #define BC_WAIT_TIME_MS			1000
 #define WLS_FW_PREPARE_TIME_MS		300
 #define WLS_FW_WAIT_TIME_MS		500
@@ -68,10 +70,8 @@
 #define BATTERY_DIGEST_LEN 32
 #define BATTERY_SS_AUTH_DATA_LEN 4
 
-#define ADAP_TYPE_SDP		1
-#define ADAP_TYPE_CDP		3
-#define ADAP_TYPE_DCP		2
-#define ADAP_TYPE_PD		6
+/* USB_ADAP_TYPE uses the 5.4 firmware numbering. */
+#define VENUS_USB_TYPE_APPLE_BRICK_ID	9
 
 #define USBPD_UVDM_SS_LEN		4
 #define USBPD_UVDM_VERIFIED_LEN		1
@@ -392,6 +392,12 @@ enum battery_time_format {
 	BATTERY_TIME_BQ_MINUTES,
 };
 
+enum venus_usb_state {
+	VENUS_USB_OFFLINE,
+	VENUS_USB_CONFIRMING,
+	VENUS_USB_ONLINE,
+};
+
 struct battery_chg_dev {
 #if defined(CONFIG_BQ_FUEL_GAUGE)
 	struct mutex temp_lock;
@@ -418,6 +424,11 @@ struct battery_chg_dev {
 	atomic_t			state;
 	struct work_struct		subsys_up_work;
 	struct work_struct		usb_type_work;
+	struct delayed_work		usb_attach_work;
+	enum venus_usb_state		usb_state;
+	unsigned long			usb_attach_deadline;
+	u32				xm_real_type;
+	int				xm_quick_charge_type;
 	int				fake_soc;
 	bool				block_tx;
 	bool				ship_mode_en;
@@ -832,8 +843,51 @@ static void battery_chg_stop_work(struct battery_chg_dev *bcdev)
 	complete(&bcdev->ack);
 	cancel_work_sync(&bcdev->subsys_up_work);
 	cancel_work_sync(&bcdev->usb_type_work);
+	cancel_delayed_work_sync(&bcdev->usb_attach_work);
 	cancel_delayed_work_sync(&bcdev->xm_prop_change_work);
 	cancel_delayed_work_sync(&bcdev->xm_charger_debug_work);
+}
+
+/* All public ONLINE reads use this state; firmware consumers retain the raw value. */
+static void venus_observe_usb_online(struct battery_chg_dev *bcdev, bool online)
+{
+	unsigned long flags, delay = msecs_to_jiffies(VENUS_USB_ATTACH_MS);
+
+	spin_lock_irqsave(&bcdev->work_lock, flags);
+	if (!bcdev->initialized || atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
+		goto out;
+
+	if (!online) {
+		WRITE_ONCE(bcdev->usb_state, VENUS_USB_OFFLINE);
+	} else if (bcdev->usb_state == VENUS_USB_OFFLINE) {
+		bcdev->usb_attach_deadline = jiffies + delay;
+		WRITE_ONCE(bcdev->usb_state, VENUS_USB_CONFIRMING);
+		pm_wakeup_dev_event(bcdev->dev, VENUS_USB_ATTACH_MS + 50, true);
+		mod_delayed_work(system_wq, &bcdev->usb_attach_work, delay);
+	} else if (bcdev->usb_state == VENUS_USB_CONFIRMING &&
+		   time_after_eq(jiffies, bcdev->usb_attach_deadline)) {
+		WRITE_ONCE(bcdev->usb_state, VENUS_USB_ONLINE);
+	}
+out:
+	spin_unlock_irqrestore(&bcdev->work_lock, flags);
+}
+
+static void venus_confirm_usb_attach(struct work_struct *work)
+{
+	struct battery_chg_dev *bcdev = container_of(to_delayed_work(work),
+					struct battery_chg_dev, usb_attach_work);
+	struct psy_state *usb = &bcdev->psy_list[PSY_TYPE_USB];
+
+	if (READ_ONCE(bcdev->usb_state) == VENUS_USB_OFFLINE ||
+	    atomic_read(&bcdev->state) != PMIC_GLINK_STATE_UP)
+		return;
+	if (read_property_id(bcdev, usb, USB_ONLINE) < 0) {
+		if (READ_ONCE(bcdev->usb_state) == VENUS_USB_CONFIRMING)
+			battery_chg_queue_delayed_work(bcdev, &bcdev->usb_attach_work, HZ);
+		return;
+	}
+	if (READ_ONCE(bcdev->usb_state) == VENUS_USB_ONLINE && !IS_ERR_OR_NULL(usb->psy))
+		power_supply_changed(usb->psy);
 }
 
 static void battery_chg_state_cb(void *priv, enum pmic_glink_state state)
@@ -843,10 +897,17 @@ static void battery_chg_state_cb(void *priv, enum pmic_glink_state state)
 	pr_debug("state: %d\n", state);
 
 	atomic_set(&bcdev->state, state);
-	if (state == PMIC_GLINK_STATE_UP)
+	if (state == PMIC_GLINK_STATE_UP) {
 		battery_chg_queue_work(bcdev, &bcdev->subsys_up_work);
-	else
+	} else {
+		unsigned long flags;
+
+		spin_lock_irqsave(&bcdev->work_lock, flags);
+		if (bcdev->usb_state == VENUS_USB_CONFIRMING)
+			WRITE_ONCE(bcdev->usb_state, VENUS_USB_OFFLINE);
+		spin_unlock_irqrestore(&bcdev->work_lock, flags);
 		WRITE_ONCE(bcdev->time_format, BATTERY_TIME_UNIDENTIFIED);
+	}
 }
 
 /**
@@ -926,7 +987,46 @@ static bool validate_message(struct battery_charger_resp_msg *resp_msg,
 	return true;
 }
 
-extern struct power_supply_desc usb_psy_desc;
+/* Keep PMIC protocol IDs in the real_type nodes; usb_type is a Linux enum. */
+static enum power_supply_usb_type venus_usb_type(u32 raw)
+{
+	switch (raw) {
+	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP:
+	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3:
+	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3P5:
+	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3_CLASSB:
+		return POWER_SUPPLY_USB_TYPE_DCP;
+	case VENUS_USB_TYPE_APPLE_BRICK_ID:
+		return POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID;
+	default:
+		return raw <= POWER_SUPPLY_USB_TYPE_PD_PPS ?
+			raw : POWER_SUPPLY_USB_TYPE_UNKNOWN;
+	}
+}
+
+static enum power_supply_type venus_supply_type(u32 raw)
+{
+	switch (venus_usb_type(raw)) {
+	case POWER_SUPPLY_USB_TYPE_DCP:
+	case POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID:
+		return POWER_SUPPLY_TYPE_USB_DCP;
+	case POWER_SUPPLY_USB_TYPE_CDP:
+		return POWER_SUPPLY_TYPE_USB_CDP;
+	case POWER_SUPPLY_USB_TYPE_ACA:
+		return POWER_SUPPLY_TYPE_USB_ACA;
+	case POWER_SUPPLY_USB_TYPE_C:
+		return POWER_SUPPLY_TYPE_USB_TYPE_C;
+	case POWER_SUPPLY_USB_TYPE_PD:
+	case POWER_SUPPLY_USB_TYPE_PD_DRP:
+	case POWER_SUPPLY_USB_TYPE_PD_PPS:
+		return POWER_SUPPLY_TYPE_USB_PD;
+	default:
+		/* The USB input exists even before APSD identifies the source. */
+		return POWER_SUPPLY_TYPE_USB;
+	}
+}
+
+static struct power_supply_desc usb_psy_desc;
 #define MODEL_DEBUG_BOARD	"Debug_Board"
 static void handle_message(struct battery_chg_dev *bcdev, void *data,
 				size_t len)
@@ -974,24 +1074,10 @@ static void handle_message(struct battery_chg_dev *bcdev, void *data,
 		if (validate_message(resp_msg, len) &&
 		    resp_msg->property_id < pst->prop_count) {
 			pst->prop[resp_msg->property_id] = resp_msg->value;
-			if (resp_msg->property_id == USB_ADAP_TYPE) {
-				switch (resp_msg->value) {
-					case ADAP_TYPE_DCP:
-						usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_DCP;
-						break;
-					case ADAP_TYPE_CDP:
-						usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_CDP;
-						break;
-					case ADAP_TYPE_PD:
-						usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_PD;
-						break;
-					case ADAP_TYPE_SDP:
-						usb_psy_desc.type = POWER_SUPPLY_TYPE_USB;
-						break;
-					default:
-						break;
-				}
-			}
+			if (resp_msg->property_id == USB_ONLINE)
+				venus_observe_usb_online(bcdev, resp_msg->value);
+			if (resp_msg->property_id == USB_ADAP_TYPE)
+				WRITE_ONCE(usb_psy_desc.type, venus_supply_type(resp_msg->value));
 			ack_set = true;
 		}
 
@@ -1111,7 +1197,7 @@ static void battery_chg_update_usb_type_work(struct work_struct *work)
 	rc = read_property_id(bcdev, pst, USB_ADAP_TYPE);
 	if (rc < 0) {
 		pr_err("Failed to read USB_ADAP_TYPE rc=%d\n", rc);
-		return;
+		goto notify;
 	}
 
 	/* Reset usb_icl_ua whenever USB adapter type changes */
@@ -1121,37 +1207,11 @@ static void battery_chg_update_usb_type_work(struct work_struct *work)
 
 	pr_debug("usb_adap_type: %u\n", pst->prop[USB_ADAP_TYPE]);
 
-	switch (pst->prop[USB_ADAP_TYPE]) {
-	case POWER_SUPPLY_USB_TYPE_SDP:
-		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB;
-		break;
-	case POWER_SUPPLY_USB_TYPE_DCP:
-	case POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID:
-	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP:
-	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3:
-	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3P5:
-	case QTI_POWER_SUPPLY_USB_TYPE_HVDCP_3_CLASSB:
-		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_DCP;
-		break;
-	case POWER_SUPPLY_USB_TYPE_CDP:
-		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_CDP;
-		break;
-	case POWER_SUPPLY_USB_TYPE_ACA:
-		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_ACA;
-		break;
-	case POWER_SUPPLY_USB_TYPE_C:
-		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_TYPE_C;
-		break;
-	case POWER_SUPPLY_USB_TYPE_PD:
-	case POWER_SUPPLY_USB_TYPE_PD_DRP:
-	case POWER_SUPPLY_USB_TYPE_PD_PPS:
-		usb_psy_desc.type = POWER_SUPPLY_TYPE_USB_PD;
-		break;
-	default:
-		//usb_psy_desc.type = POWER_SUPPLY_TYPE_USB;
-		usb_psy_desc.type = POWER_SUPPLY_TYPE_UNKNOWN;
-		break;
-	}
+notify:
+	/* Capture the raw edge even if no userspace reader is polling online. */
+	read_property_id(bcdev, pst, USB_ONLINE);
+	if (!IS_ERR_OR_NULL(pst->psy))
+		power_supply_changed(pst->psy);
 }
 
 static void handle_notification(struct battery_chg_dev *bcdev, void *data,
@@ -1171,7 +1231,8 @@ static void handle_notification(struct battery_chg_dev *bcdev, void *data,
 		pst = &bcdev->psy_list[PSY_TYPE_BATTERY];
 		break;
 	case BC_USB_STATUS_GET:
-		pst = &bcdev->psy_list[PSY_TYPE_USB];
+		if (!bcdev->reverse_chg_flag)
+			pm_wakeup_dev_event(bcdev->dev, 50, true);
 		battery_chg_queue_work(bcdev, &bcdev->usb_type_work);
 		break;
 	case BC_WLS_STATUS_GET:
@@ -1387,33 +1448,43 @@ struct quick_charge adapter_cap[11] = {
 };
 
 /* Reconstructed from qti_battery_charger_main_venus.ko in the stock vendor. */
-static u8 get_quick_charge_type(struct battery_chg_dev *bcdev)
+static int get_quick_charge_type(struct battery_chg_dev *bcdev)
 {
 	struct psy_state *batt = &bcdev->psy_list[PSY_TYPE_BATTERY];
 	struct psy_state *usb = &bcdev->psy_list[PSY_TYPE_USB];
 	struct psy_state *xm = &bcdev->psy_list[PSY_TYPE_XM];
-	u32 health, real_type, verified, apdo_max, tx_adapter;
-	int i;
+	u32 health, real_type, tx_adapter;
+	int rc, i;
 
-	read_property_id(bcdev, batt, BATT_HEALTH);
+	rc = read_property_id(bcdev, batt, BATT_HEALTH);
+	if (rc < 0)
+		return rc;
 	health = batt->prop[BATT_HEALTH];
-	read_property_id(bcdev, usb, USB_REAL_TYPE);
-	real_type = usb->prop[USB_REAL_TYPE];
-	read_property_id(bcdev, xm, XM_PROP_PD_VERIFED);
-	verified = xm->prop[XM_PROP_PD_VERIFED];
-	read_property_id(bcdev, xm, XM_PROP_APDO_MAX);
-	apdo_max = xm->prop[XM_PROP_APDO_MAX];
-	read_property_id(bcdev, xm, XM_PROP_TX_ADAPTER);
-	tx_adapter = xm->prop[XM_PROP_TX_ADAPTER];
-
 	if (health == POWER_SUPPLY_HEALTH_COLD ||
 	    health == POWER_SUPPLY_HEALTH_HOT)
 		return QUICK_CHARGE_NORMAL;
-	if (real_type == POWER_SUPPLY_USB_TYPE_PD_PPS && verified == 1)
-		return apdo_max >= 50 ? QUICK_CHARGE_SUPER : QUICK_CHARGE_TURBE;
-	if (real_type == POWER_SUPPLY_USB_TYPE_PD_PPS)
-		return QUICK_CHARGE_FAST;
 
+	rc = read_property_id(bcdev, usb, USB_REAL_TYPE);
+	if (rc < 0)
+		return rc;
+	real_type = usb->prop[USB_REAL_TYPE];
+	if (real_type == POWER_SUPPLY_USB_TYPE_PD_PPS) {
+		rc = read_property_id(bcdev, xm, XM_PROP_PD_VERIFED);
+		if (rc < 0)
+			return rc;
+		if (xm->prop[XM_PROP_PD_VERIFED] != 1)
+			return QUICK_CHARGE_FAST;
+		rc = read_property_id(bcdev, xm, XM_PROP_APDO_MAX);
+		if (rc < 0)
+			return rc;
+		return xm->prop[XM_PROP_APDO_MAX] >= 50 ?
+			QUICK_CHARGE_SUPER : QUICK_CHARGE_TURBE;
+	}
+
+	rc = read_property_id(bcdev, xm, XM_PROP_TX_ADAPTER);
+	if (rc < 0)
+		return rc;
+	tx_adapter = xm->prop[XM_PROP_TX_ADAPTER];
 	switch (tx_adapter) {
 	case ADAPTER_NONE:
 		break;
@@ -1466,7 +1537,10 @@ static int usb_psy_get_prop(struct power_supply *psy,
 
 	pval->intval = -ENODATA;
 	if (prop == POWER_SUPPLY_PROP_QUICK_CHARGE_TYPE) {
-		pval->intval = get_quick_charge_type(bcdev);
+		rc = get_quick_charge_type(bcdev);
+		if (rc < 0)
+			return -ENODATA;
+		pval->intval = rc;
 		return 0;
 	}
 	prop_id = get_property_id(pst, prop);
@@ -1477,6 +1551,10 @@ static int usb_psy_get_prop(struct power_supply *psy,
 		return rc;
 
 	pval->intval = pst->prop[prop_id];
+	if (prop == POWER_SUPPLY_PROP_ONLINE)
+		pval->intval = READ_ONCE(bcdev->usb_state) == VENUS_USB_ONLINE;
+	else if (prop == POWER_SUPPLY_PROP_USB_TYPE)
+		pval->intval = venus_usb_type(pval->intval);
 	if (prop == POWER_SUPPLY_PROP_TEMP)
 		pval->intval = DIV_ROUND_CLOSEST((int)pval->intval, 10);
 	return 0;
@@ -1532,7 +1610,7 @@ static enum power_supply_property usb_props[] = {
 
 
 
-struct power_supply_desc usb_psy_desc = {
+static struct power_supply_desc usb_psy_desc = {
 	.name			= "usb",
 	.type			= POWER_SUPPLY_TYPE_USB,
 	.properties		= usb_props,
@@ -4112,6 +4190,8 @@ static ssize_t pd_verifed_store(const struct class *c,
 	if (rc < 0)
 		return rc;
 
+	/* Authentication can finish after the last USB attach notification. */
+	battery_chg_queue_delayed_work(bcdev, &bcdev->xm_prop_change_work, 0);
 	return count;
 }
 
@@ -4567,6 +4647,28 @@ static void battery_chg_add_debugfs(struct battery_chg_dev *bcdev)
 static void battery_chg_add_debugfs(struct battery_chg_dev *bcdev) { }
 #endif
 
+/* batterysecret watches the usb supply and reads qcom-battery/real_type. */
+static void venus_notify_usb_protocol(struct battery_chg_dev *bcdev)
+{
+	struct psy_state *xm = &bcdev->psy_list[PSY_TYPE_XM];
+	u32 real_type;
+	int level;
+
+	if (IS_ERR_OR_NULL(bcdev->psy_list[PSY_TYPE_USB].psy) ||
+	    read_property_id(bcdev, xm, XM_PROP_REAL_TYPE) < 0)
+		return;
+	real_type = xm->prop[XM_PROP_REAL_TYPE];
+	level = get_quick_charge_type(bcdev);
+	if (real_type == bcdev->xm_real_type &&
+	    (level < 0 || level == bcdev->xm_quick_charge_type))
+		return;
+	bcdev->xm_real_type = real_type;
+	bcdev->xm_quick_charge_type = level;
+	dev_info(bcdev->dev, "XM real_type=%s quick_charge_type=%d\n",
+		 get_usb_type_name(real_type), level);
+	battery_chg_queue_work(bcdev, &bcdev->usb_type_work);
+}
+
 static void generate_xm_charge_uvent(struct work_struct *work)
 {
 	struct battery_chg_dev *bcdev = container_of(work, struct battery_chg_dev, xm_prop_change_work.work);
@@ -4600,6 +4702,8 @@ static void generate_xm_charge_uvent(struct work_struct *work)
 	prop_buf = (char *)get_zeroed_page(GFP_KERNEL);
 	if (!prop_buf)
 		return;
+
+	venus_notify_usb_protocol(bcdev);
 
 	/*add our prop start*/
 	reverse_chg_state_show( &(bcdev->battery_class), NULL, prop_buf);
@@ -4829,6 +4933,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 	init_completion(&bcdev->fw_update_ack);
 	INIT_WORK(&bcdev->subsys_up_work, battery_chg_subsys_up_work);
 	INIT_WORK(&bcdev->usb_type_work, battery_chg_update_usb_type_work);
+	INIT_DELAYED_WORK(&bcdev->usb_attach_work, venus_confirm_usb_attach);
 	INIT_DELAYED_WORK(&bcdev->xm_prop_change_work, generate_xm_charge_uvent);
 	INIT_DELAYED_WORK(&bcdev->xm_charger_debug_work,
 			xm_charger_debug_info_print_work);

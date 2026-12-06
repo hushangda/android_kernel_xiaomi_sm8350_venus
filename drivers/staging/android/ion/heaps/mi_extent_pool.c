@@ -103,6 +103,9 @@ static unsigned long pool_scan(struct shrinker *s, struct shrink_control *sc)
 {
 	unsigned long n = drain(sc->nr_to_scan, false);
 
+	/* A concurrent allocation or reclaim may have emptied the reserve. */
+	if (!n)
+		return SHRINK_STOP;
 	sc->nr_scanned = n;
 	return n;
 }

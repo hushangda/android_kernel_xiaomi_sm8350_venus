@@ -1080,7 +1080,16 @@ static int spi_geni_prepare_message(struct spi_controller *spi,
 		geni_se_select_mode(mas->base, GSI_DMA);
 		ret = spi_geni_map_buf(mas, spi_msg);
 	} else {
-		geni_se_select_mode(mas->base, mas->cur_xfer_mode);
+		/*
+		 * On a dedicated host SE, setup_fifo_params() only programs
+		 * SPI format and timing. setup_fifo_xfer() selects FIFO or DMA
+		 * for the actual length before starting each command. Selecting
+		 * SE_DMA here as well clears IRQ status and rewrites the mode
+		 * registers for every small command/read pair.
+		 */
+		if (spi->slave || mas->shared_ee || mas->is_le_vm ||
+		    mas->is_la_vm)
+			geni_se_select_mode(mas->base, mas->cur_xfer_mode);
 		ret = setup_fifo_params(spi_msg->spi, spi);
 	}
 

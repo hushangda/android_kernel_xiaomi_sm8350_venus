@@ -6,6 +6,7 @@
 
 #include <linux/seq_file.h>
 #include <linux/export.h>
+#include <linux/xr_qos_native.h>
 #include <trace/hooks/sched.h>
 #include <trace/hooks/binder.h>
 
@@ -235,6 +236,7 @@ enum fastpaths {
 	PREV_CPU_FASTPATH,
 	CLUSTER_PACKING_FASTPATH,
 	PIPELINE_FASTPATH,
+	LEAST_RUNNABLE_FALLBACK,
 };
 
 static inline bool is_complex_sibling_idle(int cpu)
@@ -309,7 +311,15 @@ static bool select_prev_cpu_fastpath(int prev_cpu, int start_cpu, int order_inde
 	return true;
 }
 
-#define DIRE_STRAITS_PREV_NR_LIMIT 10
+static unsigned int walt_nr_runnable(struct rq *rq)
+{
+	int nr = READ_ONCE(rq->nr_running);
+	int queued = READ_ONCE(rq->cfs.h_nr_queued);
+
+	/* EEVDF delayed sleepers are queued but do not compete for the CPU. */
+	return READ_ONCE(rq->cfs.h_nr_runnable) + max(nr - queued, 0);
+}
+
 static void walt_find_best_target(struct sched_domain *sd,
 					cpumask_t *candidates,
 					struct task_struct *p,
@@ -325,6 +335,7 @@ static void walt_find_best_target(struct sched_domain *sd,
 	int most_spare_cap_cpu = -1;
 	int least_nr_cpu = -1;
 	unsigned int cpu_rq_runnable_cnt = UINT_MAX;
+	bool least_nr_fits = false;
 	int prev_cpu = task_cpu(p);
 	int order_index = fbt_env->order_index, end_index = fbt_env->end_index;
 	int stop_index = INT_MAX;
@@ -403,6 +414,8 @@ retry:
 		for_each_cpu(i, &visit_cpus) {
 			unsigned long capacity_orig = walt_cpu_capacity(i);
 			unsigned long wake_cpu_util, new_cpu_util, new_util_cuml;
+			unsigned int nr_runnable;
+			bool fits;
 			long spare_cap;
 			unsigned int idle_exit_latency = UINT_MAX;
 			struct walt_rq *wrq = &per_cpu(walt_rq, i);
@@ -432,9 +445,15 @@ retry:
 			 * CPUs have spare capacity then use CPU with less
 			 * number of runnables.
 			 */
-			if (cpu_rq(i)->nr_running < cpu_rq_runnable_cnt) {
-				cpu_rq_runnable_cnt = cpu_rq(i)->nr_running;
+			fits = min_task_util <= capacity_orig;
+			nr_runnable = walt_nr_runnable(cpu_rq(i));
+			if (least_nr_cpu < 0 || (fits && !least_nr_fits) ||
+			    (fits == least_nr_fits &&
+			     (nr_runnable < cpu_rq_runnable_cnt ||
+			      (nr_runnable == cpu_rq_runnable_cnt && i == prev_cpu)))) {
+				cpu_rq_runnable_cnt = nr_runnable;
 				least_nr_cpu = i;
+				least_nr_fits = fits;
 			}
 
 			/*
@@ -545,22 +564,20 @@ retry:
 	}
 
 	/*
-	 * We have set idle or target as long as they are valid CPUs.
-	 * If we don't find either, then we fallback to most_spare_cap,
-	 * If we don't find most spare cap, we fallback to prev_cpu,
-	 * provided that the prev_cpu is active and has less than
-	 * DIRE_STRAITS_PREV_NR_LIMIT runnables otherwise, we fallback to cpu
-	 * with least number of runnables.
+	 * Without a fitting target, use any remaining spare capacity. Once
+	 * all eligible CPUs are saturated, utilization is clipped to capacity
+	 * and cannot distinguish their queues. Prefer a CPU which can satisfy
+	 * the task's demand, then the shortest runnable queue. Cache affinity
+	 * breaks ties between equally loaded CPUs.
 	 */
 
 	if (unlikely(cpumask_empty(candidates))) {
-		if (most_spare_cap_cpu != -1)
+		if (most_spare_wake_cap > 0 && most_spare_cap_cpu != -1)
 			cpumask_set_cpu(most_spare_cap_cpu, candidates);
-		else if (cpu_active(prev_cpu)
-			 && (cpu_rq(prev_cpu)->nr_running < DIRE_STRAITS_PREV_NR_LIMIT))
-			cpumask_set_cpu(prev_cpu, candidates);
-		else if (least_nr_cpu != -1)
+		else if (least_nr_cpu != -1) {
 			cpumask_set_cpu(least_nr_cpu, candidates);
+			fbt_env->fastpath = LEAST_RUNNABLE_FALLBACK;
+		}
 	}
 
 out:
@@ -974,7 +991,8 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 	}
 
 	if (weight == 1) {
-		if (available_idle_cpu(first_cpu) || first_cpu == prev_cpu) {
+		if (fbt_env.fastpath == LEAST_RUNNABLE_FALLBACK ||
+		    available_idle_cpu(first_cpu) || first_cpu == prev_cpu) {
 			best_energy_cpu = first_cpu;
 			goto unlock;
 		}
@@ -1203,6 +1221,11 @@ int walt_get_mvp_task_prio(struct task_struct *p)
 	if (walt_binder_low_latency_task(p))
 		return WALT_BINDER_MVP;
 
+#if defined(CONFIG_XIAOMI_XR_QOS_NATIVE) && defined(CONFIG_SCHED_WALT)
+	if (p->sched_class == &fair_sched_class &&
+	    (READ_ONCE(p->xr_qos_request) & XR_QOS_NATIVE_AUTH_VIP))
+		return WALT_RTG_MVP;
+#endif
 	if (task_rtg_high_prio(p) ||
 	    (IS_ENABLED(CONFIG_XIAOMI_METIS_PERSIST_VIP) &&
 	     p->sched_class == &fair_sched_class &&
@@ -1212,15 +1235,18 @@ int walt_get_mvp_task_prio(struct task_struct *p)
 	return WALT_NOT_MVP;
 }
 
-static inline unsigned int walt_cfs_mvp_task_limit(struct task_struct *p)
+static unsigned int walt_cfs_mvp_prio_limit(int prio)
 {
-	struct walt_task_struct *wts = task_walt(p);
-
 	/* Binder MVP tasks are high prio but have only single slice */
-	if (wts->mvp_prio == WALT_BINDER_MVP)
+	if (prio == WALT_BINDER_MVP)
 		return WALT_MVP_SLICE;
 
 	return WALT_MVP_LIMIT;
+}
+
+static inline unsigned int walt_cfs_mvp_task_limit(struct task_struct *p)
+{
+	return walt_cfs_mvp_prio_limit(task_walt(p)->mvp_prio);
 }
 
 static void walt_cfs_insert_mvp_task(struct walt_rq *wrq, struct walt_task_struct *wts,
@@ -1264,6 +1290,25 @@ void walt_cfs_deactivate_mvp_task(struct rq *rq, struct task_struct *p)
  */
 #define MAX_MVP_TIME_NS			500000000ULL
 #define MVP_THROTTLE_TIME_NS		100000000ULL
+
+/* The cooldown is wall time, including time spent running ordinary tasks. */
+static bool walt_cfs_mvp_throttled(struct rq *rq)
+{
+	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
+
+	if (!wrq->skip_mvp)
+		return false;
+
+	if (!(rq->clock_update_flags & RQCF_UPDATED))
+		update_rq_clock(rq);
+	if (rq->clock - wrq->mvp_throttle_time < MVP_THROTTLE_TIME_NS)
+		return true;
+
+	wrq->skip_mvp = false;
+	wrq->mvp_throttle_time = 0;
+	return false;
+}
+
 static void walt_cfs_account_mvp_runtime(struct rq *rq, struct task_struct *curr)
 {
 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
@@ -1283,17 +1328,11 @@ static void walt_cfs_account_mvp_runtime(struct rq *rq, struct task_struct *curr
 	if (!(rq->clock_update_flags & RQCF_UPDATED))
 		update_rq_clock(rq);
 
-	if (wrq->mvp_throttle_time) {
-		if ((rq->clock - wrq->mvp_throttle_time) > MVP_THROTTLE_TIME_NS) {
-			wrq->skip_mvp = false;
-			wrq->mvp_throttle_time = 0;
-		}
-	} else if (wrq->mvp_arrival_time) {
-		if ((rq->clock - wrq->mvp_arrival_time) > MAX_MVP_TIME_NS) {
-			wrq->skip_mvp = true;
-			wrq->mvp_arrival_time = 0;
-			wrq->mvp_throttle_time = rq->clock;
-		}
+	if (!wrq->skip_mvp && wrq->mvp_arrival_time &&
+	    rq->clock - wrq->mvp_arrival_time > MAX_MVP_TIME_NS) {
+		wrq->skip_mvp = true;
+		wrq->mvp_arrival_time = 0;
+		wrq->mvp_throttle_time = rq->clock;
 	}
 
 	/*
@@ -1351,7 +1390,7 @@ void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p)
 	 * it was once MVP but got demoted, it will not be MVP until
 	 * it goes to sleep again.
 	 */
-	if (wts->total_exec > walt_cfs_mvp_task_limit(p))
+	if (wts->total_exec > walt_cfs_mvp_prio_limit(mvp_prio))
 		return;
 
 	wts->mvp_prio = mvp_prio;
@@ -1366,6 +1405,38 @@ void walt_cfs_enqueue_task(struct rq *rq, struct task_struct *p)
 		wts->sum_exec_snapshot_for_total = p->se.sum_exec_runtime;
 		wts->sum_exec_snapshot_for_slice = p->se.sum_exec_runtime;
 	}
+}
+
+/* Reclassify a queued task without a synthetic sleep or a fresh budget. */
+void walt_cfs_refresh_mvp_locked(struct rq *rq, struct task_struct *p)
+{
+	struct walt_task_struct *wts = task_walt(p);
+	u64 runtime;
+
+	lockdep_assert_rq_held(rq);
+	if (READ_ONCE(walt_disabled) || !walt_flag_test(p, WALT_INIT) ||
+	    p->sched_class != &fair_sched_class || !task_on_rq_queued(p) ||
+	    p->se.sched_delayed || wts->mvp_prio == walt_get_mvp_task_prio(p))
+		return;
+
+	update_rq_clock(rq);
+	/* Proxy execution charges rq->curr through the donor scheduling class. */
+	if (task_current(rq, p))
+		rq->donor->sched_class->update_curr(rq);
+	runtime = p->se.sum_exec_runtime;
+	if (!list_empty(&wts->mvp_list)) {
+		/* Include execution since the last tick before dropping this source. */
+		wts->total_exec = runtime - wts->sum_exec_snapshot_for_total;
+		walt_cfs_deactivate_mvp_task(rq, p);
+	} else if (wts->total_exec) {
+		/* Keep the consumed slice, excluding execution at ordinary priority. */
+		u64 gap = runtime - wts->sum_exec_snapshot_for_total - wts->total_exec;
+
+		wts->sum_exec_snapshot_for_total += gap;
+		wts->sum_exec_snapshot_for_slice += gap;
+	}
+	walt_cfs_enqueue_task(rq, p);
+	resched_curr(rq);
 }
 
 void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
@@ -1388,7 +1459,7 @@ void walt_cfs_dequeue_task(struct rq *rq, struct task_struct *p)
 void walt_cfs_tick(struct rq *rq)
 {
 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
-	struct walt_task_struct *wts = task_walt(rq->curr);
+	struct walt_task_struct *wts;
 	bool skip_mvp;
 
 	if (unlikely(walt_disabled))
@@ -1396,18 +1467,24 @@ void walt_cfs_tick(struct rq *rq)
 
 	raw_spin_lock(&rq->__lock);
 
-	if (list_empty(&wts->mvp_list) || (wts->mvp_list.next == NULL))
+	wts = task_walt(rq->curr);
+	skip_mvp = wrq->skip_mvp;
+	walt_cfs_mvp_throttled(rq);
+	if (list_empty(&wts->mvp_list) || (wts->mvp_list.next == NULL)) {
+		if (skip_mvp && !wrq->skip_mvp && !list_empty(&wrq->mvp_tasks))
+			resched_curr(rq);
 		goto out;
+	}
 
 	/* Reschedule if RQ's skip_mvp state changes */
-	skip_mvp = wrq->skip_mvp;
 	walt_cfs_account_mvp_runtime(rq, rq->curr);
 	/*
 	 * If the current is not MVP means, we have to re-schedule to
 	 * see if we can run any other task including MVP tasks.
 	 */
 	if (((skip_mvp != wrq->skip_mvp) ||
-		(wrq->mvp_tasks.next != &wts->mvp_list)) && rq->cfs.h_nr_runnable > 1)
+		(!wrq->skip_mvp && wrq->mvp_tasks.next != &wts->mvp_list)) &&
+	    rq->cfs.h_nr_runnable > 1)
 		resched_curr(rq);
 
 out:
@@ -1434,13 +1511,15 @@ static void walt_cfs_check_preempt_wakeup(void *unused, struct rq *rq, struct ta
 
 	p_is_mvp = !list_empty(&wts_p->mvp_list) && wts_p->mvp_list.next;
 	curr_is_mvp = !list_empty(&wts_c->mvp_list) && wts_c->mvp_list.next;
+	if (!p_is_mvp && !curr_is_mvp)
+		return;
 
 	/*
 	 * current is not MVP, so preemption decision
 	 * is simple.
 	 */
 	if (!curr_is_mvp) {
-		if (p_is_mvp && !wrq->skip_mvp)
+		if (!walt_cfs_mvp_throttled(rq))
 			goto preempt;
 		return; /* CFS decides preemption */
 	}
@@ -1451,6 +1530,8 @@ static void walt_cfs_check_preempt_wakeup(void *unused, struct rq *rq, struct ta
 	 */
 	skip_mvp = wrq->skip_mvp;
 	walt_cfs_account_mvp_runtime(rq, c);
+	if (walt_cfs_mvp_throttled(rq) && skip_mvp)
+		return; /* Use the fair wakeup decision during the cooldown. */
 	resched = (skip_mvp != wrq->skip_mvp) || (wrq->mvp_tasks.next != &wts_c->mvp_list);
 
 	/*
@@ -1502,7 +1583,7 @@ static void walt_cfs_replace_next_task_fair(void *unused, struct rq *rq, struct 
 			 cpu_of(rq), ((*p)->flags & PF_KTHREAD));
 
 	/* RQ is in MVP throttled state*/
-	if (wrq->skip_mvp)
+	if (walt_cfs_mvp_throttled(rq))
 		return;
 
 	if (list_empty(&wrq->mvp_tasks)) {

@@ -101,6 +101,9 @@ typedef int __bitwise fpi_t;
 /* Free the page without taking locks. Rely on trylock only. */
 #define FPI_TRYLOCK		((__force fpi_t)BIT(2))
 
+/* Make a reserve release visible to the allocator's zone watermark check. */
+#define FPI_BYPASS_PCP		((__force fpi_t)BIT(3))
+
 /* prevent >1 _updater_ of zone percpu pageset ->high and ->batch fields */
 static DEFINE_MUTEX(pcp_batch_high_lock);
 #define MIN_PERCPU_PAGELIST_HIGH_FRACTION (8)
@@ -3221,11 +3224,11 @@ static void __free_frozen_pages(struct page *page, unsigned int order,
 	trace_android_vh_free_unref_page_bypass(page, order, migratetype, &skip_free_unref_page);
 	if (skip_free_unref_page)
 		return;
+	if (unlikely((fpi_flags & FPI_BYPASS_PCP) || is_migrate_isolate(migratetype))) {
+		free_one_page(zone, page, pfn, order, fpi_flags);
+		return;
+	}
 	if (unlikely(migratetype > MIGRATE_RECLAIMABLE)) {
-		if (unlikely(is_migrate_isolate(migratetype))) {
-			free_one_page(zone, page, pfn, order, fpi_flags);
-			return;
-		}
 #ifdef CONFIG_CMA
 		if (!cma_has_pcplist() || migratetype != MIGRATE_CMA)
 #endif
@@ -5822,6 +5825,13 @@ void __free_pages(struct page *page, unsigned int order)
 	___free_pages(page, order, FPI_NONE);
 }
 EXPORT_SYMBOL(__free_pages);
+
+#ifdef CONFIG_XIAOMI_MI_MEMPOOL
+void mi_mempool_free_for_retry(struct page *page, unsigned int order)
+{
+	___free_pages(page, order, FPI_BYPASS_PCP);
+}
+#endif
 
 /*
  * Can be called while holding raw_spin_lock or from IRQ and NMI for any

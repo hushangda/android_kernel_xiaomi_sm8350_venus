@@ -34,6 +34,8 @@ enum pause_client {
 
 #if IS_ENABLED(CONFIG_SCHED_WALT)
 
+struct rq;
+void walt_cfs_refresh_mvp_locked(struct rq *rq, struct task_struct *p);
 void sched_update_cpu_freq_min_max(const cpumask_t *cpus, u32 fmin, u32 fmax);
 
 #define MAX_CPUS_PER_CLUSTER 6

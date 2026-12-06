@@ -264,7 +264,9 @@ int ion_heap_init_shrinker(struct ion_heap *heap)
 	heap->shrinker->seeks = DEFAULT_SEEKS;
 	heap->shrinker->batch = 0;
 
-	shrinker_register(heap->shrinker);
+	/* Keep the alias callback for manual per-heap debugfs requests. */
+	if (!(heap->flags & ION_HEAP_FLAG_SHRINKER_ALIAS))
+		shrinker_register(heap->shrinker);
 	return 0;
 }
 

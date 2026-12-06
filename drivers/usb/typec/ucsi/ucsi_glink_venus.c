@@ -558,6 +558,8 @@ static int ucsi_setup(struct ucsi_dev *udev)
 		dev_err(udev->dev, "ucsi_create failed rc=%d\n", rc);
 		return rc;
 	}
+	/* qti_battery_charger_venus owns the system USB input. */
+	ucsi->quirks |= UCSI_NO_PORT_PSY;
 	ucsi_set_drvdata(ucsi, udev);
 	udev->ucsi = ucsi;
 	mutex_unlock(&udev->state_lock);

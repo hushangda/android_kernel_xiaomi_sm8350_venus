@@ -995,9 +995,8 @@ CONFIG_KSU_MANUAL_SU=y
 # CONFIG_KSU_DISABLE_POLICY is not set
 # CONFIG_KPM is not set
 
-# 6.1 BSP-first debug capture (source: 5.4 venus_defconfig)
-CONFIG_VENUS_BOOTTRACE=y
-CONFIG_VENUS_BOOTTRACE_KMSG_MAX_MB=8
+# Kernel logging and crash capture
+# CONFIG_VENUS_BOOTTRACE is not set
 CONFIG_LOG_BUF_SHIFT=20
 CONFIG_PRINTK_TIME=y
 CONFIG_PSTORE_RAM=y

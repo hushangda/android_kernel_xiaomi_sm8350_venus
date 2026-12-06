@@ -212,27 +212,12 @@ static struct folio *ractl_alloc_folio(struct readahead_control *ractl,
 	return folio;
 }
 
-/**
- * page_cache_ra_unbounded - Start unchecked readahead.
- * @ractl: Readahead control.
- * @nr_to_read: The number of pages to read.
- * @lookahead_size: Where to start the next readahead.
- *
- * This function is for filesystems to call when they want to start
- * readahead beyond a file's stated i_size.  This is almost certainly
- * not the function you want to call.  Use page_cache_async_readahead()
- * or page_cache_sync_readahead() instead.
- *
- * Context: File is referenced by caller, and ractl->mapping->invalidate_lock
- * must be held by the caller at least in shared mode.  Mutexes may be held by
- * caller.  May sleep, but will not reenter filesystem to reclaim memory.
- */
-void page_cache_ra_unbounded(struct readahead_control *ractl,
-		unsigned long nr_to_read, unsigned long lookahead_size)
+static void __page_cache_ra_unbounded(struct readahead_control *ractl,
+		unsigned long nr_to_read, unsigned long lookahead_size,
+		gfp_t gfp_mask)
 {
 	struct address_space *mapping = ractl->mapping;
 	unsigned long index = readahead_index(ractl);
-	gfp_t gfp_mask = readahead_gfp_mask(mapping);
 	unsigned long mark = ULONG_MAX, i = 0;
 	unsigned int min_nrpages = mapping_min_folio_nrpages(mapping);
 
@@ -337,6 +322,28 @@ void page_cache_ra_unbounded(struct readahead_control *ractl,
 	read_pages(ractl);
 	memalloc_nofs_restore(nofs);
 }
+
+/**
+ * page_cache_ra_unbounded - Start unchecked readahead.
+ * @ractl: Readahead control.
+ * @nr_to_read: The number of pages to read.
+ * @lookahead_size: Where to start the next readahead.
+ *
+ * This function is for filesystems to call when they want to start
+ * readahead beyond a file's stated i_size.  This is almost certainly
+ * not the function you want to call.  Use page_cache_async_readahead()
+ * or page_cache_sync_readahead() instead.
+ *
+ * Context: File is referenced by caller, and ractl->mapping->invalidate_lock
+ * must be held by the caller at least in shared mode.  Mutexes may be held by
+ * caller.  May sleep, but will not reenter filesystem to reclaim memory.
+ */
+void page_cache_ra_unbounded(struct readahead_control *ractl,
+		unsigned long nr_to_read, unsigned long lookahead_size)
+{
+	__page_cache_ra_unbounded(ractl, nr_to_read, lookahead_size,
+				  readahead_gfp_mask(ractl->mapping));
+}
 EXPORT_SYMBOL_GPL(page_cache_ra_unbounded);
 
 /*
@@ -347,7 +354,7 @@ EXPORT_SYMBOL_GPL(page_cache_ra_unbounded);
  */
 static void do_page_cache_ra(struct readahead_control *ractl,
 		unsigned long nr_to_read, unsigned long lookahead_size,
-		bool forced)
+		bool forced, gfp_t gfp)
 {
 	struct address_space *mapping = ractl->mapping;
 	unsigned long index = readahead_index(ractl);
@@ -370,7 +377,7 @@ static void do_page_cache_ra(struct readahead_control *ractl,
 	}
 
 	filemap_invalidate_lock_shared(mapping);
-	page_cache_ra_unbounded(ractl, nr_to_read, lookahead_size);
+	__page_cache_ra_unbounded(ractl, nr_to_read, lookahead_size, gfp);
 #ifdef CONFIG_64BIT
 	if (forced && lru_gen_enabled()) {
 		unsigned long i;
@@ -422,7 +429,8 @@ void force_page_cache_ra(struct readahead_control *ractl,
 
 		if (this_chunk > nr_to_read)
 			this_chunk = nr_to_read;
-		do_page_cache_ra(ractl, this_chunk, 0, true);
+		do_page_cache_ra(ractl, this_chunk, 0, true,
+				 readahead_gfp_mask(mapping));
 
 		nr_to_read -= this_chunk;
 	}
@@ -527,8 +535,21 @@ static inline int ra_alloc_folio(struct readahead_control *ractl, pgoff_t index,
 	return 0;
 }
 
+static gfp_t ra_window_gfp(gfp_t gfp, bool speculative)
+{
+	/*
+	 * Read-around and asynchronous lookahead can stop short. Direct
+	 * reclaim for these pages can stall the reader before its I/O is
+	 * even submitted. The demand path can still allocate a missing folio.
+	 */
+	if (speculative)
+		gfp = (gfp & ~(__GFP_DIRECT_RECLAIM | __GFP_NOFAIL |
+			       __GFP_MEMALLOC)) | __GFP_NOMEMALLOC;
+	return gfp;
+}
+
 void page_cache_ra_order(struct readahead_control *ractl,
-		struct file_ra_state *ra)
+		struct file_ra_state *ra, bool speculative)
 {
 	struct address_space *mapping = ractl->mapping;
 	pgoff_t start = readahead_index(ractl);
@@ -552,6 +573,7 @@ void page_cache_ra_order(struct readahead_control *ractl,
 						    &bypass);
 	if (bypass)
 		goto fallback;
+	gfp = ra_window_gfp(gfp, speculative);
 
 	limit = (i_size_read(mapping->host) - 1) >> PAGE_SHIFT;
 	limit = min(limit, ractl->_max_index);
@@ -618,9 +640,11 @@ fallback:
 	 * ->readahead() may have updated readahead window size so we have to
 	 * check there's still something to read.
 	 */
-	if (ra->size > index - start)
+	if (ra->size > index - start) {
+		gfp = ra_window_gfp(readahead_gfp_mask(mapping), speculative);
 		do_page_cache_ra(ractl, ra->size - (index - start),
-				 ra->async_size, false);
+				 ra->async_size, false, gfp);
+	}
 }
 
 static unsigned long ractl_max_pages(struct readahead_control *ractl,
@@ -698,7 +722,8 @@ void page_cache_sync_ra(struct readahead_control *ractl,
 	 * readahead state.
 	 */
 	if (contig_count <= req_count) {
-		do_page_cache_ra(ractl, req_count, 0, false);
+		do_page_cache_ra(ractl, req_count, 0, false,
+				 readahead_gfp_mask(ractl->mapping));
 		return;
 	}
 	/*
@@ -714,7 +739,7 @@ readit:
 	ra->order = 0;
 	ractl->_index = ra->start;
 	trace_android_vh_customize_ractl(ractl, ra, NULL, false);
-	page_cache_ra_order(ractl, ra);
+	page_cache_ra_order(ractl, ra, false);
 }
 EXPORT_SYMBOL_GPL(page_cache_sync_ra);
 
@@ -786,7 +811,7 @@ readit:
 	ra->async_size = ra->size;
 	ractl->_index = ra->start;
 	trace_android_vh_customize_ractl(ractl, ra, NULL, true);
-	page_cache_ra_order(ractl, ra);
+	page_cache_ra_order(ractl, ra, true);
 }
 EXPORT_SYMBOL_GPL(page_cache_async_ra);
 

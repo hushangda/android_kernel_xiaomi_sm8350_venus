@@ -5,6 +5,8 @@
 #include <linux/types.h>
 
 #ifdef CONFIG_XIAOMI_MI_MEMPOOL
+struct page;
+void mi_mempool_free_for_retry(struct page *page, unsigned int order);
 bool mi_mempool_release_for_alloc(gfp_t gfp, unsigned int order);
 void mi_mempool_retry_result(unsigned int order, bool success);
 void mi_mempool_set_scene(unsigned int scene);

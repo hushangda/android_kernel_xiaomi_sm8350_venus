@@ -54,7 +54,6 @@ void metis_persist_task_dead(struct task_struct *p)
 
 static int update_task_vip(struct task_struct *p, bool enable)
 {
-	struct walt_task_struct *wts = task_walt(p);
 	struct rq_flags rf;
 	struct rq *rq;
 	int ret;
@@ -76,14 +75,7 @@ static int update_task_vip(struct task_struct *p, bool enable)
 		goto out;
 
 	walt_flag_set(p, WALT_METIS_PERSIST_VIP, enable);
-	if (p->sched_class == &fair_sched_class && task_on_rq_queued(p) &&
-	    !p->se.sched_delayed && wts->mvp_prio != walt_get_mvp_task_prio(p)) {
-		update_rq_clock(rq);
-		if (!list_empty(&wts->mvp_list))
-			walt_cfs_deactivate_mvp_task(rq, p);
-		walt_cfs_enqueue_task(rq, p);
-		resched_curr(rq);
-	}
+	walt_cfs_refresh_mvp_locked(rq, p);
 out:
 	task_rq_unlock(rq, p, &rf);
 	return ret == -ENOENT ? 0 : ret;

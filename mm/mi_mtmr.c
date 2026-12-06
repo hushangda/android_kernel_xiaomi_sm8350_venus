@@ -76,6 +76,7 @@ static DEFINE_MUTEX(config_lock);
 static bool features[F_NR], ready;
 static unsigned int ra_count = MTMR_SLOTS, ra_age = 500, nc_ratio = 50;
 static unsigned long pinned, kcomp_scene, kslab_scene, next_pressure;
+static unsigned int nr_candidates;
 static unsigned int sample_count, sample_huge, recent_count, recent_huge;
 static atomic64_t zram_pages, zram_huge_pages, vip_promotions, file_first_count;
 static atomic64_t direct_calls, direct_pages, comp_calls, comp_pages, comp_skips;
@@ -95,10 +96,14 @@ void mi_mtmr_track(struct folio *folio, enum mi_mtmr_kind kind)
 	struct mtmr_candidate *c;
 	struct mtmr_class *s;
 
+	/*
+	 * The last PTE of a driver allocation also goes through rmap.
+	 * Only file-cache folios can be evicted by scan_candidates().
+	 */
 	if (!READ_ONCE(ready) || !kind_enabled(kind) || folio_test_anon(folio) ||
 	    folio_test_swapbacked(folio) || folio_test_dirty(folio) ||
 	    folio_test_writeback(folio) || folio_test_unevictable(folio) ||
-	    folio_mapped(folio))
+	    folio_mapped(folio) || !folio_mapping(folio))
 		return;
 	pages = folio_nr_pages(folio);
 	if (!pages || pages > 16)
@@ -126,6 +131,7 @@ void mi_mtmr_track(struct folio *folio, enum mi_mtmr_kind kind)
 	s->pages += pages;
 	s->added += pages;
 	pinned += pages;
+	nr_candidates++;
 out:
 	spin_unlock_irqrestore(&mtmr_lock, flags);
 }
@@ -158,7 +164,7 @@ void mi_mtmr_access(struct folio *folio, bool classic_lru)
 	bool promote = false;
 
 	if (!READ_ONCE(ready) || folio_test_anon(folio) ||
-	    folio_test_swapbacked(folio) ||
+	    folio_test_swapbacked(folio) || !folio_mapping(folio) ||
 	    (!kind_enabled(MI_MTMR_RA) && !kind_enabled(MI_MTMR_NOMAP) &&
 	     !READ_ONCE(features[F_VIP])))
 		return;
@@ -248,6 +254,10 @@ static unsigned long scan_candidates(int kind, unsigned long limit,
 		long n = 0;
 
 		spin_lock_irqsave(&mtmr_lock, flags);
+		if (!nr_candidates) {
+			spin_unlock_irqrestore(&mtmr_lock, flags);
+			break;
+		}
 		c = candidates[i];
 		if (!c.folio || (kind >= 0 && c.kind != kind) ||
 		    (!force && !release_only && kind_enabled(c.kind) &&
@@ -257,6 +267,7 @@ static unsigned long scan_candidates(int kind, unsigned long limit,
 			continue;
 		}
 		candidates[i].folio = NULL;
+		nr_candidates--;
 		s = &classes[c.kind];
 		s->pages -= c.pages;
 		pinned -= c.pages;
@@ -277,7 +288,8 @@ static unsigned long scan_candidates(int kind, unsigned long limit,
 			folio_unlock(c.folio);
 		}
 		folio_put(c.folio);
-		scanned += c.pages;
+		/* The shrinker budgets objects, explicit reclaim budgets pages. */
+		scanned += release_only ? 1 : c.pages;
 		(*objects)++;
 		spin_lock_irqsave(&mtmr_lock, flags);
 		if (n > 0) {
@@ -293,12 +305,11 @@ static unsigned long scan_candidates(int kind, unsigned long limit,
 
 static unsigned long tracking_count(struct shrinker *s, struct shrink_control *sc)
 {
-	unsigned int i, n = 0;
+	unsigned int n;
 	unsigned long flags;
 
 	spin_lock_irqsave(&mtmr_lock, flags);
-	for (i = 0; i < MTMR_SLOTS; i++)
-		n += !!candidates[i].folio;
+	n = nr_candidates;
 	spin_unlock_irqrestore(&mtmr_lock, flags);
 	return n;
 }
@@ -310,7 +321,7 @@ static unsigned long tracking_scan(struct shrinker *s, struct shrink_control *sc
 	/* Shrinker units are tracking objects released, not claimed free pages. */
 	scan_candidates(-1, sc->nr_to_scan, true, true, &objects);
 	sc->nr_scanned = objects;
-	return objects;
+	return objects ?: SHRINK_STOP;
 }
 
 static bool scene_busy(bool compress)

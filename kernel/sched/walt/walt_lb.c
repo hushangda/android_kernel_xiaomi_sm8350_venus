@@ -326,7 +326,8 @@ static int walt_lb_pull_tasks(int dst_cpu, int src_cpu, struct task_struct **pul
 		if (!cpumask_test_cpu(dst_cpu, p->cpus_ptr))
 			continue;
 
-		if (task_on_cpu(src_rq, p))
+		/* EEVDF keeps delayed sleepers on cfs_tasks until final dequeue. */
+		if (task_on_cpu(src_rq, p) || p->se.sched_delayed)
 			continue;
 
 		if (!_walt_can_migrate_task(p, dst_cpu, to_lower, to_higher,
@@ -359,7 +360,7 @@ static int walt_lb_pull_tasks(int dst_cpu, int src_cpu, struct task_struct **pul
 		if (!cpumask_test_cpu(dst_cpu, p->cpus_ptr))
 			continue;
 
-		if (task_on_cpu(src_rq, p))
+		if (task_on_cpu(src_rq, p) || p->se.sched_delayed)
 			continue;
 
 		if (!_walt_can_migrate_task(p, dst_cpu, to_lower, to_higher,
@@ -498,10 +499,15 @@ static int walt_lb_find_busiest_similar_cap_cpu(int dst_cpu, const cpumask_t *sr
 	struct walt_rq *wrq;
 
 	for_each_cpu(i, src_mask) {
+		struct rq *rq = cpu_rq(i);
+		unsigned int nr_fair = READ_ONCE(rq->cfs.h_nr_runnable);
+
 		wrq = &per_cpu(walt_rq, i);
 		trace_walt_lb_cpu_util(i, wrq);
 
-		if (cpu_rq(i)->nr_running < 2 || !cpu_rq(i)->cfs.h_nr_runnable)
+		/* A delayed sleeper does not compete with the one runnable task. */
+		if (!nr_fair || (nr_fair == 1 &&
+		    READ_ONCE(rq->nr_running) <= READ_ONCE(rq->cfs.h_nr_queued)))
 			continue;
 
 		util = walt_lb_cpu_util(i);
@@ -884,19 +890,27 @@ static void walt_newidle_balance(struct rq *this_rq,
 
 	rq_unpin_lock(this_rq, rf);
 
+	/* The unhalt IPI can interrupt a pick that already dropped this lock. */
+	if (!force_overload)
+		rq_modified_clear(this_rq);
+
 	/*
 	 * Since we drop rq lock while doing RT balance,
 	 * check if any tasks are queued on this and bail out
 	 * early.
 	 */
-	if (walt_balance_rt(this_rq) || this_rq->nr_running)
-		goto rt_pulled;
+	if (walt_balance_rt(this_rq)) {
+		*pulled_task = -1;
+		goto check_queues;
+	}
+	if (this_rq->nr_running)
+		goto check_queues;
 
 	if (!force_overload && !get_rd_overloaded(this_rq->rd))
-		goto repin;
+		goto check_queues;
 
 	if (atomic_read(&this_rq->nr_iowait) && !enough_idle)
-		goto repin;
+		goto check_queues;
 
 	help_min_cap = should_help_min_cap(this_cpu);
 	raw_spin_unlock(&this_rq->__lock);
@@ -961,19 +975,18 @@ found_busy_cpu:
 
 unlock:
 	raw_spin_lock(&this_rq->__lock);
-rt_pulled:
-	if (this_rq->cfs.h_nr_runnable && !*pulled_task)
+check_queues:
+	/* The fair picker also needs to finish delayed dequeues. */
+	if (this_rq->cfs.h_nr_queued && !*pulled_task)
 		*pulled_task = 1;
 
-	/* Is there a task of a high priority class? */
-	if (this_rq->nr_running != this_rq->cfs.h_nr_runnable)
+	if (!force_overload && rq_modified_above(this_rq, &fair_sched_class))
 		*pulled_task = -1;
 
 	/* reset the idle time stamp if we pulled any task */
 	if (*pulled_task)
 		this_rq->idle_stamp = 0;
 
-repin:
 	rq_repin_lock(this_rq, rf);
 
 	trace_walt_newidle_balance(this_cpu, busy_cpu, *pulled_task,

@@ -13,6 +13,80 @@
 
 #define RWBS_LEN	10
 
+/*
+ * Track allocation tags, including unused plug reservations. The bio event
+ * identifies the submitting task even if another task dispatches the request.
+ */
+TRACE_EVENT(block_rq_tag,
+	TP_PROTO(struct request *rq, const char *action, const struct bio *bio),
+	TP_ARGS(rq, action, bio),
+	TP_STRUCT__entry(
+		__field(dev_t, dev)
+		__field(unsigned int, hctx)
+		__field(int, tag)
+		__field(bool, sched)
+		__field(pid_t, tgid)
+		__field(sector_t, sector)
+		__field(unsigned int, bytes)
+		__array(char, rwbs, RWBS_LEN)
+		__array(char, comm, TASK_COMM_LEN)
+		__string(action, action)
+	),
+	TP_fast_assign(
+		__entry->dev = rq->q->disk ? disk_devt(rq->q->disk) : 0;
+		__entry->hctx = rq->mq_hctx->queue_num;
+		__entry->sched = rq->internal_tag >= 0;
+		__entry->tag = __entry->sched ? rq->internal_tag : rq->tag;
+		__entry->tgid = current->tgid;
+		__entry->sector = bio ? bio->bi_iter.bi_sector : 0;
+		__entry->bytes = bio ? bio->bi_iter.bi_size : 0;
+		blk_fill_rwbs(__entry->rwbs, rq->cmd_flags);
+		memcpy(__entry->comm, current->comm, TASK_COMM_LEN);
+		__assign_str(action);
+	),
+	TP_printk("%u,%u hctx=%u sched=%d tag=%d %s %s %llu + %u bytes tgid=%d [%s]",
+		  MAJOR(__entry->dev), MINOR(__entry->dev), __entry->hctx,
+		  __entry->sched, __entry->tag, __get_str(action), __entry->rwbs,
+		  (unsigned long long)__entry->sector, __entry->bytes,
+		  __entry->tgid, __entry->comm)
+);
+
+TRACE_EVENT(block_rq_tag_wait,
+	TP_PROTO(struct blk_mq_hw_ctx *hctx, const struct sbitmap *sb,
+		 blk_opf_t opf, unsigned int shallow, bool sched, bool reserved),
+	TP_ARGS(hctx, sb, opf, shallow, sched, reserved),
+	TP_STRUCT__entry(
+		__field(dev_t, dev)
+		__field(unsigned int, hctx)
+		__field(unsigned int, depth)
+		__field(unsigned int, used)
+		__field(unsigned int, shallow)
+		__field(bool, sched)
+		__field(bool, reserved)
+		__array(char, rwbs, RWBS_LEN)
+	),
+	TP_fast_assign(
+		unsigned int i;
+
+		__entry->dev = hctx->queue->disk ? disk_devt(hctx->queue->disk) : 0;
+		__entry->hctx = hctx->queue_num;
+		__entry->depth = sb->depth;
+		__entry->used = 0;
+		for (i = 0; i < sb->map_nr; i++)
+			__entry->used += hweight_long(READ_ONCE(sb->map[i].word) &
+					~READ_ONCE(sb->map[i].cleared) &
+					BITMAP_LAST_WORD_MASK(__map_depth(sb, i)));
+		__entry->shallow = shallow;
+		__entry->sched = sched;
+		__entry->reserved = reserved;
+		blk_fill_rwbs(__entry->rwbs, opf);
+	),
+	TP_printk("%u,%u hctx=%u sched=%d reserved=%d used=%u/%u shallow=%u %s",
+		  MAJOR(__entry->dev), MINOR(__entry->dev), __entry->hctx,
+		  __entry->sched, __entry->reserved, __entry->used,
+		  __entry->depth, __entry->shallow, __entry->rwbs)
+);
+
 #define IOPRIO_CLASS_STRINGS \
 	{ IOPRIO_CLASS_NONE,	"none" }, \
 	{ IOPRIO_CLASS_RT,	"rt" }, \

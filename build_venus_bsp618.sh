@@ -134,12 +134,14 @@ PY
     )
 fi
 
-# First build uses the complete validated configuration, not a reduced
-# board defconfig. Existing output configurations remain user-controlled.
+# First build uses the complete ROM configuration. Older output directories
+# may still have the Venus /metadata logger enabled.
 # REUSE_CONFIG=0 explicitly regenerates the board defconfig.
 if [[ ${REUSE_CONFIG:-1} == 1 ]]; then
     if [[ ! -f $out/.config ]]; then
         cp "$root/configs/venus_6.18.65_verified.config" "$out/.config"
+    elif grep -Fxq 'CONFIG_VENUS_BOOTTRACE=y' "$out/.config"; then
+        "$root/scripts/config" --file "$out/.config" --disable VENUS_BOOTTRACE
     fi
     make "${args[@]}" olddefconfig
 else
@@ -157,6 +159,7 @@ for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
     elif line.startswith('# CONFIG_') and line.endswith(' is not set'):
         values[line[2:-11]] = 'n'
 expected = {
+    'CONFIG_VENUS_BOOTTRACE': 'n',
     'CONFIG_LOCALVERSION': '"-venus-bsp618"',
     'CONFIG_LOCALVERSION_AUTO': 'y',
     'CONFIG_MODULES': 'y',

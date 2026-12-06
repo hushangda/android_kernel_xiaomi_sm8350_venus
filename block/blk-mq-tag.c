@@ -18,6 +18,7 @@
 #include "blk-mq-sched.h"
 
 #undef CREATE_TRACE_POINTS
+#include <trace/events/block.h>
 #include <trace/hooks/blk.h>
 
 #include <linux/android_kabi.h>
@@ -190,6 +191,9 @@ unsigned int blk_mq_get_tag(struct blk_mq_alloc_data *data)
 			break;
 
 		bt_prev = bt;
+		trace_block_rq_tag_wait(data->hctx, &bt->sb, data->cmd_flags,
+					data->shallow_depth, data->rq_flags & RQF_SCHED_TAGS,
+					data->flags & BLK_MQ_REQ_RESERVED);
 		trace_android_rvh_blk_mq_get_tag(NULL);
 		io_schedule();
 

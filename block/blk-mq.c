@@ -448,6 +448,7 @@ static struct request *blk_mq_rq_ctx_init(struct blk_mq_alloc_data *data,
 	/* tag was already set */
 	WRITE_ONCE(rq->deadline, 0);
 	req_ref_set(rq, 1);
+	trace_block_rq_tag(rq, "get", NULL);
 
 	return rq;
 }
@@ -815,6 +816,7 @@ static void __blk_mq_free_request(struct request *rq)
 
 	blk_crypto_free_request(rq);
 	blk_pm_mark_last_busy(rq);
+	trace_block_rq_tag(rq, "put", NULL);
 	rq->mq_hctx = NULL;
 
 	if (rq->tag != BLK_MQ_NO_TAG) {
@@ -1250,6 +1252,7 @@ void blk_mq_end_request_batch(struct io_comp_batch *iob)
 			cur_hctx = rq->mq_hctx;
 		}
 		tags[nr_tags++] = rq->tag;
+		trace_block_rq_tag(rq, "put", NULL);
 	}
 
 	if (nr_tags)
@@ -3322,6 +3325,7 @@ new_request:
 	rq_qos_track(q, rq, bio);
 
 	blk_mq_bio_to_request(rq, bio, nr_segs);
+	trace_block_rq_tag(rq, "bio", bio);
 
 	if (bio_zone_write_plugging(bio))
 		blk_zone_write_plug_init_request(rq);

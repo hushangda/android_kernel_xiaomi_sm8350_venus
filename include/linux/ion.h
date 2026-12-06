@@ -75,6 +75,8 @@ struct ion_heap_ops {
  * heap flags - flags between the heaps and core ion code
  */
 #define ION_HEAP_FLAG_DEFER_FREE BIT(0)
+/* Shared pools are already registered by their owning heap. */
+#define ION_HEAP_FLAG_SHRINKER_ALIAS BIT(1)
 
 /**
  * private flags - flags internal to ion

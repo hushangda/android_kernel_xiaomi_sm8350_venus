@@ -70,6 +70,9 @@
 #include <linux/workqueue_api.h>
 #include <linux/livepatch_sched.h>
 #include <linux/xr_qos_native.h>
+#if defined(CONFIG_SCHED_WALT) && defined(CONFIG_XIAOMI_XR_QOS_NATIVE)
+#include <linux/sched/walt.h>
+#endif
 
 #ifdef CONFIG_PREEMPT_DYNAMIC
 # ifdef CONFIG_GENERIC_IRQ_ENTRY
@@ -2025,6 +2028,7 @@ int xr_qos_native_set(struct task_struct *p, u32 qos, bool unprivileged)
 	struct rq_flags rf;
 	struct rq *rq;
 	unsigned int level = qos & 0xf, type = (qos >> 4) & 3;
+	u32 request = level ? qos : 0;
 	unsigned int floor;
 	int ret = 0;
 
@@ -2043,7 +2047,17 @@ int xr_qos_native_set(struct task_struct *p, u32 qos, bool unprivileged)
 	} else if (unprivileged && !uid_eq(current_euid(), task_uid(p))) {
 		ret = -EPERM;
 	} else {
-		WRITE_ONCE(p->xr_qos_request, level ? qos : 0);
+#ifdef CONFIG_SCHED_WALT
+		u32 previous = p->xr_qos_request;
+
+		if (!unprivileged && qos == 0x26)
+			request |= XR_QOS_NATIVE_AUTH_VIP;
+#endif
+		WRITE_ONCE(p->xr_qos_request, request);
+#ifdef CONFIG_SCHED_WALT
+		if ((previous ^ request) & XR_QOS_NATIVE_AUTH_VIP)
+			walt_cfs_refresh_mvp_locked(rq, p);
+#endif
 		WRITE_ONCE(p->xr_qos_util_min, floor);
 		uclamp_rq_reinc_id(rq, p, UCLAMP_MIN);
 		if (task_on_rq_queued(p))

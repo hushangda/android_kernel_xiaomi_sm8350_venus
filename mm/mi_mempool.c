@@ -4,7 +4,7 @@
  *
  * Reserved pages remain normally allocated and referenced. To assist a
  * slowpath allocation, release one matching-order block through the normal
- * free path and let the original allocation context retry. No insertion of
+ * buddy free path and let the original allocation context retry. No insertion of
  * already prepared pages into frozen-page allocations, no CMA/zone/NUMA or
  * memcg constraint bypass, and no duplicate page-owner/KASAN setup.
  */
@@ -135,7 +135,8 @@ static unsigned long pool_scan(struct shrinker *s, struct shrink_control *sc)
 	unsigned long n = mi_pool_drain(sc->nr_to_scan);
 
 	sc->nr_scanned = n;
-	return n;
+	/* Another allocator or reclaimer may already have emptied the pool. */
+	return n ?: SHRINK_STOP;
 }
 
 static void mi_pool_refill(struct work_struct *work)
@@ -180,7 +181,7 @@ static void mi_pool_refill(struct work_struct *work)
 			__free_pages(page, p->order);
 		}
 	}
-	/* Bounded refill and no direct reclaim or emergency reserves. */
+	/* Optional reserves can wait for the next refill instead of waking kswapd. */
 	for (i = 0; i < MI_POOL_CLASSES; i++) {
 		struct mi_pool_class *p = &pools[i];
 
@@ -194,8 +195,7 @@ static void mi_pool_refill(struct work_struct *work)
 			if (global_zone_page_state(NR_FREE_PAGES) <
 			    threshold_pages() + (1UL << p->order))
 				break;
-			page = alloc_pages(GFP_NOWAIT | __GFP_NOWARN | __GFP_NOMEMALLOC,
-					   p->order);
+			page = alloc_pages(__GFP_NOWARN | __GFP_NOMEMALLOC, p->order);
 			spin_lock_irqsave(&pool_lock, flags);
 			if (!page) {
 				refill_failures++;
@@ -268,7 +268,7 @@ out:
 	spin_unlock_irqrestore(&pool_lock, flags);
 	if (!page)
 		return false;
-	__free_pages(page, order);
+	mi_mempool_free_for_retry(page, order);
 	return true;
 }
 

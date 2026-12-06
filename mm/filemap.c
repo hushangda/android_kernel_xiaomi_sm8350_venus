@@ -3353,6 +3353,8 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
 	struct file *fpin = NULL;
 	vm_flags_t vm_flags = vmf->vma->vm_flags;
 	unsigned short mmap_miss;
+	void *shadow;
+	bool workingset;
 	bool skip = false;
 
 	trace_android_vh_do_sync_mmap_readahead(vmf, &skip);
@@ -3376,7 +3378,7 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
 			ra->size *= 2;
 		ra->async_size = HPAGE_PMD_NR;
 		ra->order = HPAGE_PMD_ORDER;
-		page_cache_ra_order(&ractl, ra);
+		page_cache_ra_order(&ractl, ra, false);
 		return fpin;
 	}
 #endif
@@ -3410,6 +3412,17 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
 	 */
 	if (mmap_miss > MMAP_LOTSAMISS)
 		return fpin;
+
+	/*
+	 * A recently reclaimed target is competing for cache space. Service
+	 * the fault before issuing another window of neighbouring reads.
+	 * Only regular file-cache shadows encode a workingset eviction.
+	 */
+	shadow = xa_load(&mapping->i_pages, vmf->pgoff);
+	if (xa_is_value(shadow) && !shmem_mapping(mapping) &&
+	    !dax_mapping(mapping) &&
+	    workingset_test_recent(shadow, true, &workingset, false))
+		return maybe_unlock_mmap_for_io(vmf, fpin);
 
 	if (vm_flags & VM_EXEC) {
 		/*
@@ -3455,7 +3468,7 @@ static struct file *do_sync_mmap_readahead(struct vm_fault *vmf)
 	trace_android_vh_page_cache_readahead_start(file, vmf->pgoff,
 			ra->size, true);
 	trace_android_vh_customize_ractl(&ractl, ra, vmf->vma, false);
-	page_cache_ra_order(&ractl, ra);
+	page_cache_ra_order(&ractl, ra, true);
 	trace_android_vh_page_cache_readahead_end(file, vmf->pgoff);
 	return fpin;
 }
