@@ -13,6 +13,7 @@
 .*
 *.a
 *.asn1.[ch]
+*.bak
 *.bc
 *.bin
 *.bz2
@@ -40,8 +41,10 @@
 *.mod.c
 *.o
 *.o.*
+*.orig
 *.patch
 *.pyc
+*.rej
 *.rmeta
 *.rpm
 *.rsi
@@ -71,6 +74,8 @@ modules.order
 /vmlinux-gdb.py
 /vmlinuz
 /System.map
+/out/
+/out-*/
 /modules.builtin
 /modules.builtin.modinfo
 /modules.builtin.ranges
