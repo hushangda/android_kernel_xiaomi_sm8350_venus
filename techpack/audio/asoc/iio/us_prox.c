@@ -98,19 +98,20 @@ static const struct iio_buffer_setup_ops us_buffer_setup_ops = {
 	.predisable = us_buffer_predisable,
 };
 
+static const struct iio_trigger_ops us_sensor_trigger_ops = {
+	//.owner = THIS_MODULE,
+};
+
 /*
- * MIUS 数据由 us_afe_callback() 直接推入缓冲，trigger 中断不会触发；
- * 但 6.18 的 iio_enable_buffers() 会用这套 handler 去 request_threaded_irq，
- * 传 NULL 会返回 -EINVAL，导致 buffer 永远起不来，故给一个空实现。
+ * The MIUS data path pushes samples from us_afe_callback(), so the trigger
+ * interrupt is never raised. IIO still requests the poll function's IRQ when
+ * a triggered buffer is enabled, and request_threaded_irq() rejects a NULL
+ * handler/thread pair, so provide a no-op one.
  */
 static irqreturn_t us_prox_trigger_handler(int irq, void *p)
 {
 	return IRQ_HANDLED;
 }
-
-static const struct iio_trigger_ops us_sensor_trigger_ops = {
-	//.owner = THIS_MODULE,
-};
 
 static int us_setup_trigger_sensor(struct iio_dev *indio_dev)
 {
@@ -147,7 +148,8 @@ int us_afe_callback(int data)
 	pr_info("%s: data = %d\n", __func__, data);
 
 	/*
-	 * 距离 HAL 依据 raw 值判断 near/far：0 为远、1 为近。
+	 * The proximity HAL reports near/far from the raw IIO value: 0 is
+	 * far and 1 is near. Keep the raw value in that range.
 	 */
 	el_data.data1 = data ? 1 : 0;
 
@@ -199,6 +201,9 @@ static struct attribute_group us_prox_attribute_group = {
 static int us_proximity_read_raw(struct iio_dev *indio_dev,
 	struct iio_chan_spec const *chan, int *val, int *val2, long mask)
 {
+	/* The sensor HAL converts raw with scale*(raw+offset); the driver
+	 * emits the binary near/far state directly, so expose scale=1.
+	 */
 	switch (mask) {
 	case IIO_CHAN_INFO_SCALE:
 		*val = 1;
@@ -211,7 +216,6 @@ static int us_proximity_read_raw(struct iio_dev *indio_dev,
 }
 
 static const struct iio_info us_proximity_info = {
-	//.driver_module = THIS_MODULE,
 	.read_raw = us_proximity_read_raw,
 	.attrs = &us_prox_attribute_group,
 };
