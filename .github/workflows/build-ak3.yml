@@ -49,18 +49,41 @@ jobs:
             python3 python3-setuptools pahole zip unzip rsync cpio kmod zstd \
             clang lld llvm gcc-aarch64-linux-gnu
 
-      - name: Install LLVM 22 (align with release build)
+      - name: Install clang 22 (AOSP r584948 first, LLVM 22 fallback)
         run: |
-          set -euo pipefail
-          # 官方包由 clang 22.0.1 编译（Android r584948c）；此处装同大版本的 LLVM 22，
-          # 使代码生成与主包同一代。下载失败直接失败，不做静默降级。
+          set -uo pipefail
+          # 官方包由 clang 22.0.1 (Android r584948c) 编译。下载在 runner 上执行，
+          # 先直接取 AOSP prebuilts 里那一套；取不到再退回同大版本 LLVM 22。
+          WORK="$RUNNER_TEMP/tc"; mkdir -p "$WORK"; cd "$WORK"
+          HIT=""
+          for REF in main android17-release android16-release android15-release; do
+            U="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$REF/clang-r584948.tar.gz"
+            echo "== 尝试 $REF"
+            if curl -fsSL --retry 1 --retry-delay 3 --max-time 600 -o c.tgz "$U" \
+               && [ "$(stat -c%s c.tgz)" -gt 1000000 ] && tar -tzf c.tgz > /dev/null 2>&1; then
+              HIT="$REF"; break
+            fi
+            rm -f c.tgz
+          done
+          if [ -n "$HIT" ]; then
+            mkdir -p clang && tar -xzf c.tgz -C clang
+            if [ -x clang/bin/clang ]; then
+              echo "LLVM_BIN=$WORK/clang/bin" >> "$GITHUB_ENV"
+              echo "$WORK/clang/bin" >> "$GITHUB_PATH"
+              echo "CLANG_FLAVOR=AOSP clang-r584948 ($HIT)" >> "$GITHUB_ENV"
+              "$WORK/clang/bin/clang" --version
+              exit 0
+            fi
+          fi
+          echo "::warning::AOSP clang-r584948 取不到，改用 LLVM 22.1.8"
           curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
           chmod +x /tmp/llvm.sh
           sudo /tmp/llvm.sh 22
           LLVM_BIN=/usr/lib/llvm-22/bin
-          test -x "$LLVM_BIN/clang" || { echo "::error::clang-22 未安装成功"; exit 1; }
+          test -x "$LLVM_BIN/clang" || { echo "::error::clang-22 安装失败"; exit 1; }
           echo "LLVM_BIN=$LLVM_BIN" >> "$GITHUB_ENV"
           echo "$LLVM_BIN" >> "$GITHUB_PATH"
+          echo "CLANG_FLAVOR=LLVM 22.1.8 (android r584948 不可得)" >> "$GITHUB_ENV"
           "$LLVM_BIN/clang" --version
           "$LLVM_BIN/ld.lld" --version
 
