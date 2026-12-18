@@ -40,6 +40,20 @@ jobs:
             python3 python3-setuptools pahole zip unzip rsync cpio kmod zstd \
             clang lld llvm gcc-aarch64-linux-gnu
 
+      - name: Build newer pahole (percpu >4096 vars)
+        continue-on-error: true
+        run: |
+          set -x
+          sudo apt-get install -y --no-install-recommends \
+            cmake pkg-config libdw-dev libelf-dev zlib1g-dev libbpf-dev libzstd-dev || true
+          git clone --depth 1 -b v1.27 https://github.com/acmel/dwarves.git /tmp/dwarves
+          cmake -S /tmp/dwarves -B /tmp/dwarves/build \
+                -DCMAKE_BUILD_TYPE=Release -DLIBBPF_EMBEDDED=OFF
+          cmake --build /tmp/dwarves/build -j"$(nproc)"
+          sudo install -m 755 /tmp/dwarves/build/pahole /usr/local/bin/pahole
+          hash -r
+          command -v pahole && pahole --version
+
       - name: Select LLVM toolchain
         run: |
           LLVM_BIN=$(dirname "$(readlink -f "$(command -v clang)")")
@@ -58,9 +72,19 @@ jobs:
 
       - name: Build kernel image
         run: |
-          make ARCH=arm64 LLVM=1 O=out \
-               VERSION=6 PATCHLEVEL=18 SUBLEVEL=21 \
-               -j"$(nproc)" Image Image.gz
+          set -o pipefail
+          MK="make ARCH=arm64 LLVM=1 O=out VERSION=6 PATCHLEVEL=18 SUBLEVEL=21"
+          if ! $MK -j"$(nproc)" Image Image.gz 2>&1 | tee /tmp/build.log; then
+            if grep -q "Failed to generate BTF" /tmp/build.log; then
+              echo "::warning::pahole 仍不支持 >4096 per-CPU 变量，关闭 CONFIG_DEBUG_INFO_BTF 后重链"
+              ./scripts/config --file out/.config -d DEBUG_INFO_BTF -d DEBUG_INFO_BTF_MODULES
+              $MK olddefconfig
+              $MK -j"$(nproc)" Image Image.gz
+            else
+              exit 1
+            fi
+          fi
+          ls -l out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz
 
       - name: Verify vermagic matches release
         run: |
