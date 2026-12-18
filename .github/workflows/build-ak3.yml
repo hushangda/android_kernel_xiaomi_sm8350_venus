@@ -56,10 +56,10 @@ jobs:
           # 先直接取 AOSP prebuilts 里那一套；取不到再退回同大版本 LLVM 22。
           WORK="$RUNNER_TEMP/tc"; mkdir -p "$WORK"; cd "$WORK"
           HIT=""
-          for REF in main android17-release android16-release android15-release; do
+          for REF in main android17-release android16-release android15-release android-latest-release; do
             U="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/$REF/clang-r584948.tar.gz"
             echo "== 尝试 $REF"
-            if curl -fsSL --retry 1 --retry-delay 3 --max-time 600 -o c.tgz "$U" \
+            if curl -fsSL --retry 1 --retry-delay 3 --max-time 180 -o c.tgz "$U" \
                && [ "$(stat -c%s c.tgz)" -gt 1000000 ] && tar -tzf c.tgz > /dev/null 2>&1; then
               HIT="$REF"; break
             fi
