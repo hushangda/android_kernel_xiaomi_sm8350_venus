@@ -19,7 +19,10 @@ env:
   KBUILD_BUILD_HOST: build-host
   KBUILD_BUILD_VERSION: "1"
   KBUILD_BUILD_TIMESTAMP: "Wed Sep 23 09:23:45 UTC 2026"
-  OUT: /tmp/out
+  # 关键：setlocalversion 在 LOCALVERSION 未设置时会追加 "+"，导致 vermagic 变 ...-4k+；
+  # 设为空串即可抑制，同时不影响 CONFIG_LOCALVERSION 参与拼接。
+  LOCALVERSION: ""
+  OUT: out
 
 jobs:
   build:
@@ -67,14 +70,6 @@ jobs:
           echo "$LLVM_BIN" >> "$GITHUB_PATH"
           "$LLVM_BIN/clang" --version
           "$LLVM_BIN/ld.lld" --version
-
-      - name: Neutralize setlocalversion (no "+" suffix)
-        run: |
-          # setlocalversion --short 在“不在 tag 上”时无条件输出 "+"，
-          # 会让 vermagic 变成 ...-4k+，与官方不符。置空实现后
-          # 内核版本只由 CONFIG_LOCALVERSION 决定。
-          printf '#!/bin/sh\nexit 0\n' > scripts/setlocalversion
-          chmod +x scripts/setlocalversion
 
       - name: Configure (release-compatible .config)
         run: |
