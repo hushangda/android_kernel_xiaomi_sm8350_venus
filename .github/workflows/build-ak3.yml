@@ -14,6 +14,12 @@ permissions:
 env:
   KVER: "6.18.21"
   KVERMAGIC: "6.18.21-android17-5-g805aa6adea19-abogki576585092-4k SMP preempt mod_unload aarch64"
+  # 与官方 kleaf 构建的身份/时间戳对齐（只影响 /proc/version 括号内文字，不影响 vermagic）
+  KBUILD_BUILD_USER: kleaf
+  KBUILD_BUILD_HOST: build-host
+  KBUILD_BUILD_VERSION: "1"
+  KBUILD_BUILD_TIMESTAMP: "Wed Sep 23 09:23:45 UTC 2026"
+  OUT: /tmp/out
 
 jobs:
   build:
@@ -62,35 +68,44 @@ jobs:
           "$LLVM_BIN/clang" --version
           "$LLVM_BIN/ld.lld" --version
 
+      - name: Neutralize setlocalversion (no "+" suffix)
+        run: |
+          # setlocalversion --short 在“不在 tag 上”时无条件输出 "+"，
+          # 会让 vermagic 变成 ...-4k+，与官方不符。置空实现后
+          # 内核版本只由 CONFIG_LOCALVERSION 决定。
+          printf '#!/bin/sh\nexit 0\n' > scripts/setlocalversion
+          chmod +x scripts/setlocalversion
+
       - name: Configure (release-compatible .config)
         run: |
-          mkdir -p out
-          cp .github/ak3/official.config out/.config
-          make ARCH=arm64 LLVM=1 O=out \
+          mkdir -p "$OUT"
+          cp .github/ak3/official.config "$OUT/.config"
+          make ARCH=arm64 LLVM=1 O="$OUT" \
                VERSION=6 PATCHLEVEL=18 SUBLEVEL=21 olddefconfig
-          grep -E '^CONFIG_(MODVERSIONS|MODULE_SIG|LOCALVERSION|LTO_)' out/.config || true
+          grep -E '^CONFIG_(MODVERSIONS|MODULE_SIG|LOCALVERSION|LTO_)' "$OUT/.config" || true
+          echo "kernelrelease: $(make -s ARCH=arm64 LLVM=1 O="$OUT" VERSION=6 PATCHLEVEL=18 SUBLEVEL=21 kernelrelease)"
 
       - name: Build kernel image
         run: |
           set -o pipefail
-          MK="make ARCH=arm64 LLVM=1 O=out VERSION=6 PATCHLEVEL=18 SUBLEVEL=21"
+          MK="make ARCH=arm64 LLVM=1 O=$OUT VERSION=6 PATCHLEVEL=18 SUBLEVEL=21"
           if ! $MK -j"$(nproc)" Image Image.gz 2>&1 | tee /tmp/build.log; then
             if grep -q "Failed to generate BTF" /tmp/build.log; then
               echo "::warning::pahole 仍不支持 >4096 per-CPU 变量，关闭 CONFIG_DEBUG_INFO_BTF 后重链"
-              ./scripts/config --file out/.config -d DEBUG_INFO_BTF -d DEBUG_INFO_BTF_MODULES
+              ./scripts/config --file "$OUT/.config" -d DEBUG_INFO_BTF -d DEBUG_INFO_BTF_MODULES
               $MK olddefconfig
               $MK -j"$(nproc)" Image Image.gz
             else
               exit 1
             fi
           fi
-          ls -l out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz
+          ls -l "$OUT"/arch/arm64/boot/Image "$OUT"/arch/arm64/boot/Image.gz
 
       - name: Verify vermagic matches release
         run: |
           set -euo pipefail
-          strings -n 20 out/arch/arm64/boot/Image | grep -m1 '^Linux version' || true
-          GOT=$(strings -n 20 out/arch/arm64/boot/Image | grep -m1 'mod_unload' | tr -s ' ' | sed 's/^ //;s/ $//')
+          strings -n 20 "$OUT"/arch/arm64/boot/Image | grep -m1 '^Linux version' || true
+          GOT=$(strings -n 20 "$OUT"/arch/arm64/boot/Image | grep -m1 'mod_unload' | tr -s ' ' | sed 's/^ //;s/ $//')
           echo "vermagic: $GOT"
           if [ "$GOT" != "$KVERMAGIC" ]; then
             echo "::error::vermagic 与发布包不一致，模块将无法加载"
@@ -100,7 +115,7 @@ jobs:
       - name: Package AnyKernel3
         run: |
           set -euo pipefail
-          kernel=out/arch/arm64/boot/Image.gz
+          kernel=$OUT/arch/arm64/boot/Image.gz
           test -s "$kernel"
           git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ak3
           cp "$kernel" ak3/Image.gz
