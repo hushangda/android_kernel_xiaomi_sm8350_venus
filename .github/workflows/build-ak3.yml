@@ -9,6 +9,13 @@ on:
 permissions:
   contents: read
 
+# 与 release DSL-kernel-6.18.21-venus 保持 vermagic 一致，
+# 使 ROM 里 vendor_dlkm 的模块仍能加载；两者只差 usb host 修复。
+env:
+  KVER: "6.18.21"
+  KLOCAL: "-android17-5-g805aa6adea19-abogki576585092-4k"
+  KVERMAGIC: "6.18.21-android17-5-g805aa6adea19-abogki576585092-4k SMP preempt mod_unload aarch64"
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -24,7 +31,7 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
                       /opt/hostedtoolcache/CodeQL /usr/local/share/boost
           sudo docker image prune -af || true
-          df -h
+          df -h /
 
       - name: Install build dependencies
         run: |
@@ -42,29 +49,43 @@ jobs:
           "$LLVM_BIN/clang" --version
           "$LLVM_BIN/ld.lld" --version
 
-      - name: Configure (venus_defconfig)
-        run: make -j"$(nproc)" ARCH=arm64 LLVM=1 O=out venus_defconfig
+      - name: Configure (release-compatible .config)
+        run: |
+          mkdir -p out
+          cp .github/ak3/official.config out/.config
+          make ARCH=arm64 LLVM=1 O=out \
+               VERSION=6 PATCHLEVEL=18 SUBLEVEL=21 \
+               LOCALVERSION="$KLOCAL" olddefconfig
+          grep -E '^CONFIG_(MODVERSIONS|MODULE_SIG|LOCALVERSION|LTO_)' out/.config || true
 
       - name: Build kernel image
-        run: make -j"$(nproc)" ARCH=arm64 LLVM=1 O=out Image Image.gz
+        run: |
+          make ARCH=arm64 LLVM=1 O=out \
+               VERSION=6 PATCHLEVEL=18 SUBLEVEL=21 \
+               LOCALVERSION="$KLOCAL" \
+               -j"$(nproc)" Image Image.gz
 
-      - name: Build dtbo (best effort)
-        continue-on-error: true
-        run: make -j"$(nproc)" ARCH=arm64 LLVM=1 O=out dtbs
+      - name: Verify vermagic matches release
+        run: |
+          set -euo pipefail
+          strings -n 20 out/arch/arm64/boot/Image | grep -m1 '^Linux version' || true
+          GOT=$(strings -n 20 out/arch/arm64/boot/Image | grep -m1 'mod_unload' | tr -s ' ' | sed 's/^ //;s/ $//')
+          echo "vermagic: $GOT"
+          if [ "$GOT" != "$KVERMAGIC" ]; then
+            echo "::error::vermagic 与发布包不一致，模块将无法加载"
+            exit 1
+          fi
 
       - name: Package AnyKernel3
         run: |
           set -euo pipefail
-          kernel=out/arch/arm64/boot/Image
+          kernel=out/arch/arm64/boot/Image.gz
           test -s "$kernel"
           git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ak3
-          cp "$kernel" ak3/Image
+          cp "$kernel" ak3/Image.gz
           cp .github/ak3/anykernel.sh ak3/anykernel.sh
-          if [ -s out/arch/arm64/boot/dtb.img ]; then
-            cp out/arch/arm64/boot/dtb.img ak3/dtb.img
-          fi
           ( cd ak3 && rm -rf .git && zip -r9 "../venus-ak3-${GITHUB_SHA::8}.zip" . >/dev/null )
-          ls -lh venus-ak3-*.zip
+          unzip -l "venus-ak3-${GITHUB_SHA::8}.zip" | head -12
 
       - name: Upload AK3 zip
         uses: actions/upload-artifact@v4
