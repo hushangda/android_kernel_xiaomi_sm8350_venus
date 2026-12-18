@@ -201,7 +201,6 @@ int xhci_plat_probe(struct platform_device *pdev, struct device *sysdev, const s
 		ret = PTR_ERR(hcd->regs);
 		goto put_hcd;
 	}
-
 	hcd->rsrc_start = res->start;
 	hcd->rsrc_len = resource_size(res);
 
@@ -419,6 +418,17 @@ static int xhci_generic_plat_probe(struct platform_device *pdev)
 
 	if (!sysdev)
 		sysdev = &pdev->dev;
+
+	/*
+	 * Vendor DWC3 (qcom,dwc-usb3-msm) sets "linux,sysdev_is_parent" so the
+	 * HCD's DMA is performed by the ssusb glue device (which owns the
+	 * IOMMU domain) instead of the dwc3 child. Without this the xHCI rings
+	 * are allocated with the wrong DMA device and the controller wedges
+	 * as soon as it is started.
+	 */
+	if (sysdev->parent && sysdev->parent->of_node &&
+	    device_property_read_bool(sysdev, "linux,sysdev_is_parent"))
+		sysdev = sysdev->parent;
 
 	if (WARN_ON(!sysdev->dma_mask)) {
 		/* Platform did not initialize dma_mask */
