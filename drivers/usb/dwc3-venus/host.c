@@ -7,6 +7,7 @@
  * Authors: Felipe Balbi <balbi@ti.com>,
  */
 
+#include <linux/irq.h>
 #include <linux/platform_device.h>
 
 #include "core.h"
@@ -43,30 +44,21 @@ out:
 
 int dwc3_host_init(struct dwc3 *dwc)
 {
-	struct property_entry	props[6];
+	struct property_entry	props[8];
 	struct platform_device	*xhci;
 	int			ret, irq;
-	struct resource		*res;
-	struct platform_device	*dwc3_pdev = to_platform_device(dwc->dev);
+	struct resource		*res = &dwc->xhci_resources[1];
 	int			prop_idx = 0;
 
 	irq = dwc3_host_get_irq(dwc);
 	if (irq < 0)
-		return irq;
+		return dev_err_probe(dwc->dev, irq, "failed to resolve xHCI IRQ\n");
 
-	res = platform_get_resource_byname(dwc3_pdev, IORESOURCE_IRQ, "host");
-	if (!res)
-		res = platform_get_resource_byname(dwc3_pdev, IORESOURCE_IRQ,
-				"dwc_usb3");
-	if (!res)
-		res = platform_get_resource(dwc3_pdev, IORESOURCE_IRQ, 0);
-	if (!res)
-		return -ENOMEM;
-
-	dwc->xhci_resources[1].start = irq;
-	dwc->xhci_resources[1].end = irq;
-	dwc->xhci_resources[1].flags = res->flags;
-	dwc->xhci_resources[1].name = res->name;
+	/* OF resolves IRQs on demand without populating platform resources. */
+	res->start = irq;
+	res->end = irq;
+	res->flags = IORESOURCE_IRQ | irq_get_trigger_type(irq);
+	res->name = dev_name(dwc->dev);
 
 	xhci = platform_device_alloc("xhci-hcd", PLATFORM_DEVID_AUTO);
 	if (!xhci) {
@@ -86,6 +78,16 @@ int dwc3_host_init(struct dwc3 *dwc)
 	}
 
 	memset(props, 0, sizeof(struct property_entry) * ARRAY_SIZE(props));
+
+	/*
+	 * Required by the SM8350 xHCI core: the event ring base lives in a
+	 * 64-bit register that latches high dword first, and the TRB cache is
+	 * smaller than the buffer size assumed by xhci_map_urb_for_dma().
+	 * Without these the controller DMAs the event ring from a bogus
+	 * address as soon as a device is attached.
+	 */
+	props[prop_idx++] = PROPERTY_ENTRY_BOOL("xhci-sg-trb-cache-size-quirk");
+	props[prop_idx++] = PROPERTY_ENTRY_BOOL("write-64-hi-lo-quirk");
 
 	if (dwc->usb3_lpm_capable)
 		props[prop_idx++] = PROPERTY_ENTRY_BOOL("usb3-lpm-capable");
@@ -137,4 +139,3 @@ void dwc3_host_exit(struct dwc3 *dwc)
 	dwc->xhci = NULL;
 }
 EXPORT_SYMBOL(dwc3_host_exit);
-
