@@ -1,14 +1,14 @@
 ### AnyKernel3 Ramdisk Mod Script
 ## osm0sis @ xda-developers
-## venus (Xiaomi Mi 11 / SM8350) - BSP 6.18
+## 与 DSL-kernel-6.18.21-venus 保持同一刷写形态：只换内核，不动 ramdisk
 
 ### AnyKernel setup
 # global properties
 properties() { '
-kernel.string=venus 6.18 BSP kernel
-do.devicecheck=0
+kernel.string=venus 6.18.21 + usb OTG host fix
+do.devicecheck=1
 do.modules=0
-do.systemless=1
+do.systemless=0
 do.cleanup=1
 do.cleanuponabort=0
 device.name1=venus
@@ -23,15 +23,9 @@ supported.vendorpatchlevels=
 
 
 ### AnyKernel install
-## boot files attributes
-boot_attributes() {
-set_perm_recursive 0 0 755 644 $RAMDISK/*;
-set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
-} # end attributes
-
 # boot shell variables
-BLOCK=/dev/block/bootdevice/by-name/boot;
-IS_SLOT_DEVICE=0;
+BLOCK=boot;
+IS_SLOT_DEVICE=1;
 RAMDISK_COMPRESSION=auto;
 PATCH_VBMETA_FLAG=auto;
 
@@ -39,7 +33,6 @@ PATCH_VBMETA_FLAG=auto;
 . tools/ak3-core.sh;
 
 # boot install
-dump_boot;
-
-write_boot;
+split_boot;
+flash_boot;
 ## end boot install
