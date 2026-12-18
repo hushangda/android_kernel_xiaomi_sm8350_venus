@@ -1,0 +1,74 @@
+name: build-ak3-venus
+
+on:
+  push:
+    branches:
+      - ak3-actions
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune -af || true
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev libncurses-dev \
+            python3 python3-setuptools pahole zip unzip rsync cpio kmod zstd \
+            clang lld llvm gcc-aarch64-linux-gnu
+
+      - name: Select LLVM toolchain
+        run: |
+          LLVM_BIN=$(dirname "$(readlink -f "$(command -v clang)")")
+          echo "LLVM_BIN=$LLVM_BIN" >> "$GITHUB_ENV"
+          echo "$LLVM_BIN" >> "$GITHUB_PATH"
+          "$LLVM_BIN/clang" --version
+          "$LLVM_BIN/ld.lld" --version
+
+      - name: Configure (venus_defconfig)
+        run: make -j"$(nproc)" ARCH=arm64 LLVM=1 O=out venus_defconfig
+
+      - name: Build kernel image
+        run: make -j"$(nproc)" ARCH=arm64 LLVM=1 O=out Image Image.gz
+
+      - name: Build dtbo (best effort)
+        continue-on-error: true
+        run: make -j"$(nproc)" ARCH=arm64 LLVM=1 O=out dtbs
+
+      - name: Package AnyKernel3
+        run: |
+          set -euo pipefail
+          kernel=out/arch/arm64/boot/Image
+          test -s "$kernel"
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3.git ak3
+          cp "$kernel" ak3/Image
+          cp .github/ak3/anykernel.sh ak3/anykernel.sh
+          if [ -s out/arch/arm64/boot/dtb.img ]; then
+            cp out/arch/arm64/boot/dtb.img ak3/dtb.img
+          fi
+          ( cd ak3 && rm -rf .git && zip -r9 "../venus-ak3-${GITHUB_SHA::8}.zip" . >/dev/null )
+          ls -lh venus-ak3-*.zip
+
+      - name: Upload AK3 zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: venus-ak3
+          path: venus-ak3-*.zip
+          if-no-files-found: error
