@@ -49,6 +49,21 @@ jobs:
             python3 python3-setuptools pahole zip unzip rsync cpio kmod zstd \
             clang lld llvm gcc-aarch64-linux-gnu
 
+      - name: Install LLVM 22 (align with release build)
+        run: |
+          set -euo pipefail
+          # 官方包由 clang 22.0.1 编译（Android r584948c）；此处装同大版本的 LLVM 22，
+          # 使代码生成与主包同一代。下载失败直接失败，不做静默降级。
+          curl -fsSL https://apt.llvm.org/llvm.sh -o /tmp/llvm.sh
+          chmod +x /tmp/llvm.sh
+          sudo /tmp/llvm.sh 22
+          LLVM_BIN=/usr/lib/llvm-22/bin
+          test -x "$LLVM_BIN/clang" || { echo "::error::clang-22 未安装成功"; exit 1; }
+          echo "LLVM_BIN=$LLVM_BIN" >> "$GITHUB_ENV"
+          echo "$LLVM_BIN" >> "$GITHUB_PATH"
+          "$LLVM_BIN/clang" --version
+          "$LLVM_BIN/ld.lld" --version
+
       - name: Build newer pahole (percpu >4096 vars)
         continue-on-error: true
         run: |
