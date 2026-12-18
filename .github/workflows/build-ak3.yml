@@ -13,7 +13,6 @@ permissions:
 # 使 ROM 里 vendor_dlkm 的模块仍能加载；两者只差 usb host 修复。
 env:
   KVER: "6.18.21"
-  KLOCAL: "-android17-5-g805aa6adea19-abogki576585092-4k"
   KVERMAGIC: "6.18.21-android17-5-g805aa6adea19-abogki576585092-4k SMP preempt mod_unload aarch64"
 
 jobs:
@@ -54,15 +53,13 @@ jobs:
           mkdir -p out
           cp .github/ak3/official.config out/.config
           make ARCH=arm64 LLVM=1 O=out \
-               VERSION=6 PATCHLEVEL=18 SUBLEVEL=21 \
-               LOCALVERSION="$KLOCAL" olddefconfig
+               VERSION=6 PATCHLEVEL=18 SUBLEVEL=21 olddefconfig
           grep -E '^CONFIG_(MODVERSIONS|MODULE_SIG|LOCALVERSION|LTO_)' out/.config || true
 
       - name: Build kernel image
         run: |
           make ARCH=arm64 LLVM=1 O=out \
                VERSION=6 PATCHLEVEL=18 SUBLEVEL=21 \
-               LOCALVERSION="$KLOCAL" \
                -j"$(nproc)" Image Image.gz
 
       - name: Verify vermagic matches release
