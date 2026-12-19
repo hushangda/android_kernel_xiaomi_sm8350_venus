@@ -117,9 +117,18 @@ jobs:
             cmake --build /tmp/dwarves/build -j"$(nproc)" || return 1
             sudo install -m 755 /tmp/dwarves/build/pahole /usr/local/bin/pahole && return 0
           }
-          build_pahole v1.30 || build_pahole v1.27 || true
+          if build_pahole v1.30; then
+            PAHOLE_TAG=v1.30
+          else
+            echo "::warning::dwarves v1.30 构建失败，退回已实测可用的 v1.27"
+            rm -rf /tmp/dwarves/build
+            build_pahole v1.27 || { echo "::error::pahole 1.27 也编不出来"; exit 1; }
+            PAHOLE_TAG="v1.27(fallback)"
+          fi
           hash -r
+          echo "PAHOLE_TAG=$PAHOLE_TAG" >> "$GITHUB_ENV"
           command -v pahole && pahole --version
+          echo "pahole: $PAHOLE_TAG" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Select LLVM toolchain
         run: |
@@ -144,15 +153,15 @@ jobs:
           MK="make ARCH=arm64 LLVM=1 O=$OUT VERSION=6 PATCHLEVEL=18 SUBLEVEL=21"
           if ! $MK -j"$(nproc)" Image Image.gz 2>&1 | tee /tmp/build.log; then
             if grep -q "Failed to generate BTF" /tmp/build.log; then
-              echo "::warning::pahole 仍不支持 >4096 per-CPU 变量，关闭 CONFIG_DEBUG_INFO_BTF 后重链"
-              ./scripts/config --file "$OUT/.config" -d DEBUG_INFO_BTF -d DEBUG_INFO_BTF_MODULES
-              $MK olddefconfig
-              $MK -j"$(nproc)" Image Image.gz
-            else
-              exit 1
+              echo "::error::pahole ${PAHOLE_TAG:-unknown} 无法处理本内核 per-CPU 变量，BTF 生成失败。"
+              echo "::error::拒绝关闭 CONFIG_DEBUG_INFO_BTF——关掉 BTF 会与官方包不一致，整轮作废。"
             fi
+            exit 1
           fi
           ls -l "$OUT"/arch/arm64/boot/Image "$OUT"/arch/arm64/boot/Image.gz
+          echo "--- BTF 段校验 ---"
+          readelf -S "$OUT"/vmlinux | grep -E '\.BTF' || { echo "::error::vmlinux 缺少 .BTF 段"; exit 1; }
+          echo "pahole used: ${PAHOLE_TAG:-unknown}"
 
       - name: Verify vermagic matches release
         run: |
