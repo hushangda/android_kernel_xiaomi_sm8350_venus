@@ -160,7 +160,6 @@ int xhci_start(struct xhci_hcd *xhci)
 	xhci_dbg_trace(xhci, trace_xhci_dbg_init, "// Turn on HC, cmd = 0x%x.",
 			temp);
 	writel(temp, &xhci->op_regs->command);
-
 	/*
 	 * Wait for the HCHalted Status bit to be 0 to indicate the host is
 	 * running.
@@ -612,8 +611,19 @@ static int xhci_init(struct usb_hcd *hcd)
 static int xhci_run_finished(struct xhci_hcd *xhci)
 {
 	struct xhci_interrupter *ir = xhci->interrupters[0];
+	struct usb_hcd		*hcd = xhci_to_hcd(xhci);
 	unsigned long	flags;
 	u32		temp;
+	int		ret = 0;
+
+	/*
+	 * QCOM/SM8350 vendor workaround (present in the 5.4 tree): mask the
+	 * IRQ line while starting the HC. As soon as CMD_RUN clears HCHalted
+	 * the controller raises a flood of port-change events that xhci_irq
+	 * is not yet ready to service, which wedges the device.
+	 */
+	if (hcd->irq > 0)
+		disable_irq(hcd->irq);
 
 	/*
 	 * Enable interrupts before starting the host (xhci 4.2 and 5.5.2).
@@ -631,8 +641,8 @@ static int xhci_run_finished(struct xhci_hcd *xhci)
 
 	if (xhci_start(xhci)) {
 		xhci_halt(xhci);
-		spin_unlock_irqrestore(&xhci->lock, flags);
-		return -ENODEV;
+		ret = -ENODEV;
+		goto out;
 	}
 
 	xhci->cmd_ring_state = CMD_RING_STATE_RUNNING;
@@ -640,9 +650,11 @@ static int xhci_run_finished(struct xhci_hcd *xhci)
 	if (xhci->quirks & XHCI_NEC_HOST)
 		xhci_ring_cmd_db(xhci);
 
+out:
 	spin_unlock_irqrestore(&xhci->lock, flags);
-
-	return 0;
+	if (hcd->irq > 0)
+		enable_irq(hcd->irq);
+	return ret;
 }
 
 /*
@@ -5558,6 +5570,7 @@ int xhci_gen_setup(struct usb_hcd *hcd, xhci_get_quirks_t get_quirks)
 	retval = xhci_init(hcd);
 	if (retval)
 		return retval;
+
 	xhci_dbg(xhci, "Called HCD init\n");
 
 	if (xhci_hcd_is_usb3(hcd))

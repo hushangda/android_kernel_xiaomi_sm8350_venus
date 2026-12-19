@@ -75,7 +75,8 @@ struct us_prox_el_data {
 
 static const struct iio_chan_spec us_proximity_channels[] = {
 	US_SENSORS_CHANNELS(IIO_PROXIMITY,
-		BIT(IIO_CHAN_INFO_RAW) | BIT(IIO_CHAN_INFO_SAMP_FREQ),
+		BIT(IIO_CHAN_INFO_RAW) | BIT(IIO_CHAN_INFO_SAMP_FREQ) |
+		BIT(IIO_CHAN_INFO_SCALE) | BIT(IIO_CHAN_INFO_OFFSET),
 		0, 0, IIO_NO_MOD, 'u', IIO_LE, 16, 16, 0),
 	IIO_CHAN_SOFT_TIMESTAMP(2)
 };
@@ -100,6 +101,17 @@ static const struct iio_buffer_setup_ops us_buffer_setup_ops = {
 static const struct iio_trigger_ops us_sensor_trigger_ops = {
 	//.owner = THIS_MODULE,
 };
+
+/*
+ * The MIUS data path pushes samples from us_afe_callback(), so the trigger
+ * interrupt is never raised. IIO still requests the poll function's IRQ when
+ * a triggered buffer is enabled, and request_threaded_irq() rejects a NULL
+ * handler/thread pair, so provide a no-op one.
+ */
+static irqreturn_t us_prox_trigger_handler(int irq, void *p)
+{
+	return IRQ_HANDLED;
+}
 
 static int us_setup_trigger_sensor(struct iio_dev *indio_dev)
 {
@@ -135,10 +147,11 @@ int us_afe_callback(int data)
 	el_data.timestamp = timespec64_to_ns(&ts);
 	pr_info("%s: data = %d\n", __func__, data);
 
-	if (!data)
-		el_data.data1 = 0;
-	else
-		el_data.data1 = 5;
+	/*
+	 * The proximity HAL reports near/far from the raw IIO value: 0 is
+	 * far and 1 is near. Keep the raw value in that range.
+	 */
+	el_data.data1 = data ? 1 : 0;
 
 	if (g_us_prox) {
 		ret = iio_push_to_buffers(g_us_prox->prox_idev, (unsigned char *)&el_data);
@@ -185,8 +198,25 @@ static struct attribute_group us_prox_attribute_group = {
 	.attrs = us_prox_attributes,
 };
 
+static int us_proximity_read_raw(struct iio_dev *indio_dev,
+	struct iio_chan_spec const *chan, int *val, int *val2, long mask)
+{
+	/* The sensor HAL converts raw with scale*(raw+offset); the driver
+	 * emits the binary near/far state directly, so expose scale=1.
+	 */
+	switch (mask) {
+	case IIO_CHAN_INFO_SCALE:
+		*val = 1;
+		return IIO_VAL_INT;
+	case IIO_CHAN_INFO_OFFSET:
+		*val = 0;
+		return IIO_VAL_INT;
+	}
+	return -EINVAL;
+}
+
 static const struct iio_info us_proximity_info = {
-	//.driver_module = THIS_MODULE,
+	.read_raw = us_proximity_read_raw,
 	.attrs = &us_prox_attribute_group,
 };
 
@@ -213,7 +243,7 @@ static int us_proximity_iio_setup(struct us_prox_data *data)
 
 	priv_data = iio_priv(idev);
 	*priv_data = data;
-	ret = iio_triggered_buffer_setup(idev, NULL, NULL,
+	ret = iio_triggered_buffer_setup(idev, us_prox_trigger_handler, NULL,
 					&us_buffer_setup_ops);
 	if (ret < 0)
 		goto free_iio_p;

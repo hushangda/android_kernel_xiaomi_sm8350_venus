@@ -868,8 +868,10 @@ static int __soc_pcm_open(struct snd_soc_pcm_runtime *rtd,
 	snd_soc_dpcm_mutex_assert_held(rtd);
 
 #ifdef CONFIG_AUDIO_QGKI
-	if (rtd->dai_link->no_host_mode)
+	if (rtd->dai_link->no_host_mode) {
+		substream->hw_no_buffer = 1;
 		snd_soc_set_runtime_hwparams(substream, &no_host_hardware);
+	}
 #endif
 
 	for_each_rtd_components(rtd, i, component)
